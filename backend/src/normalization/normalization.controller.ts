@@ -247,6 +247,32 @@ export class NormalizationController {
     });
   }
 
+  @Get('normalize/medicine-details')
+  async getMedicineDetails(
+    @Query('rxcui') rxcui?: string,
+    @Query('name') name?: string,
+    @Query('setId') setId?: string,
+  ) {
+    const details = await this.externalTerminologies.getMedicineDetails(rxcui || '', name, setId);
+    return {
+      success: !!details,
+      data: details,
+    };
+  }
+
+  @Get('normalize/medicine-spls')
+  async getMedicineSpls(
+    @Query('rxcui') rxcui?: string,
+    @Query('name') name?: string,
+  ) {
+    const spls = await this.externalTerminologies.getMedicineSpls(rxcui || '', name);
+    return {
+      success: true,
+      count: spls.length,
+      data: spls,
+    };
+  }
+
   @Get('normalize/disease-clinical-profile')
   async getDiseaseClinicalProfile(
     @Query('code') code: string,

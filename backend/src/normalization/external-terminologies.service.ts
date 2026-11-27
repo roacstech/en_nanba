@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import * as fs from 'fs';
 import * as path from 'path';
 import { Pool } from 'pg';
+import { DailyMedService, CompleteMedicineDetails, SplLabelOption } from './dailymed.service';
 import { MEDICAL_DICTIONARIES } from './medical-dictionary.data';
 import { LiveApiCodeMatch } from '../common/interfaces/clinical.interface';
 import { ALL_ICD11_DISEASES, Icd11DiseaseEntry } from './icd11-diseases.data';
@@ -180,7 +181,10 @@ export class ExternalTerminologiesService implements OnModuleDestroy {
     ['observable entity', 10967],
   ]);
 
-  constructor(private configService: ConfigService) {
+  constructor(
+    private configService: ConfigService,
+    private dailyMedService: DailyMedService,
+  ) {
     this.initFullIcd11Dataset();
     this.initFoundationDataset();
     this.initSnomedDbPool();
@@ -1679,21 +1683,23 @@ export class ExternalTerminologiesService implements OnModuleDestroy {
       const code = matchedAtc || (rxcui ? `RX-${rxcui}` : 'ATC/FDA');
       const pharmClass = r.openfda?.pharm_class_epc?.[0] || r.openfda?.pharm_class_moa?.[0] || 'Prescription Pharmaceutical';
 
-      let rawIndication = r.indications_and_usage?.[0] || r.purpose?.[0] || r.description?.[0] || '';
+      let rawIndication = (Array.isArray(r.indications_and_usage) ? r.indications_and_usage.join('\n\n') : r.indications_and_usage) ||
+        (Array.isArray(r.purpose) ? r.purpose.join('\n\n') : r.purpose) ||
+        (Array.isArray(r.description) ? r.description.join('\n\n') : r.description) || '';
       rawIndication = rawIndication
         .replace(/^1\s*INDICATIONS\s*(AND\s*USAGE)?/i, '')
         .replace(/INDICATIONS:?/i, '')
-        .replace(/\s+/g, ' ')
         .trim();
-      const description = rawIndication.length > 280 ? rawIndication.slice(0, 277) + '...' : (rawIndication || 'Official FDA approved clinical prescription drug.');
+      const description = rawIndication || 'Official FDA approved clinical prescription drug.';
 
-      let rawAdverse = r.adverse_reactions?.[0] || r.warnings_and_cautions?.[0] || r.warnings?.[0] || '';
+      let rawAdverse = (Array.isArray(r.adverse_reactions) ? r.adverse_reactions.join('\n\n') : r.adverse_reactions) ||
+        (Array.isArray(r.warnings_and_cautions) ? r.warnings_and_cautions.join('\n\n') : r.warnings_and_cautions) ||
+        (Array.isArray(r.warnings) ? r.warnings.join('\n\n') : r.warnings) || '';
       rawAdverse = rawAdverse
         .replace(/^6\s*ADVERSE\s*REACTIONS/i, '')
         .replace(/ADVERSE REACTIONS:?/i, '')
-        .replace(/\s+/g, ' ')
         .trim();
-      const sideEffects = rawAdverse.length > 280 ? rawAdverse.slice(0, 277) + '...' : (rawAdverse || 'Consult official FDA package insert for comprehensive adverse reactions profile.');
+      const sideEffects = rawAdverse || 'Consult official FDA package insert for comprehensive adverse reactions profile.';
 
       const rawText = generic + ' ' + brand + ' ' + (r.dosage_and_administration?.[0] || '');
       const qtyMatch = rawText.match(/\b(\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml|units(?:\/ml)?|%|mcg\/dose|iu))\b/i);
@@ -1720,6 +1726,8 @@ export class ExternalTerminologiesService implements OnModuleDestroy {
         else route = 'Oral';
       }
 
+      const splSetId = r.id || r.set_id || r.openfda?.spl_set_id?.[0] || r.openfda?.spl_id?.[0];
+
       return {
         code,
         rxNormCui: rxcui,
@@ -1733,6 +1741,8 @@ export class ExternalTerminologiesService implements OnModuleDestroy {
         dosageForm,
         route,
         sideEffects,
+        setId: splSetId,
+        hasFullPrescribingInfo: true,
       };
     };
 
@@ -1811,6 +1821,25 @@ export class ExternalTerminologiesService implements OnModuleDestroy {
           if (!seen.has(key)) {
             seen.add(key);
             merged.push(item);
+          }
+        }
+
+        // Enrich top matching entries with DailyMed complete package inserts if available
+        if (query && merged.length > 0) {
+          const topItem = merged[0];
+          const cui = topItem.rxNormCui || (topItem.code.startsWith('RX-') ? topItem.code.replace('RX-', '') : undefined);
+          if (cui && /^\d+$/.test(cui)) {
+            try {
+              const fullSpl = await this.dailyMedService.getCompleteMedicineDetails(cui, query, topItem.setId);
+              if (fullSpl) {
+                if (fullSpl.description) topItem.description = fullSpl.description;
+                if (fullSpl.side_effects) topItem.sideEffects = fullSpl.side_effects;
+                if (fullSpl.set_id) topItem.setId = fullSpl.set_id;
+                topItem.hasFullPrescribingInfo = true;
+              }
+            } catch (err: any) {
+              this.logger.warn(`DailyMed enrichment skipped for ${query}: ${err.message}`);
+            }
           }
         }
 
@@ -4664,6 +4693,14 @@ export class ExternalTerminologiesService implements OnModuleDestroy {
       total: entries.length,
       entry: entries,
     };
+  }
+
+  async getMedicineDetails(rxcui: string, name?: string, setId?: string): Promise<CompleteMedicineDetails> {
+    return this.dailyMedService.getCompleteMedicineDetails(rxcui, name, setId);
+  }
+
+  async getMedicineSpls(rxcui: string, name?: string): Promise<SplLabelOption[]> {
+    return this.dailyMedService.getSplList(rxcui, name);
   }
 }
 

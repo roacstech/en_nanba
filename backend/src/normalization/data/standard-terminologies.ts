@@ -11,6 +11,8 @@ export interface TerminologyEntry {
   route?: string;
   rxNormCui?: string;
   sideEffects?: string;
+  setId?: string;
+  hasFullPrescribingInfo?: boolean;
 }
 
 import { OFFICIAL_SNOMED_CONCEPTS } from './snomed-concepts.data';

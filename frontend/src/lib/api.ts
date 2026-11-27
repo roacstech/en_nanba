@@ -439,6 +439,62 @@ export interface TerminologyEntry {
   route?: string;
   rxNormCui?: string;
   sideEffects?: string;
+  setId?: string;
+  hasFullPrescribingInfo?: boolean;
+}
+
+export interface SplSourceAttribution {
+  source: 'DailyMed' | 'openFDA' | 'RxNorm';
+  setId?: string;
+  url?: string;
+  publishedDate?: string;
+  manufacturer?: string;
+  retrievedSections: string[];
+}
+
+export interface SplLabelOption {
+  setId: string;
+  title: string;
+  publishedDate?: string;
+}
+
+export interface CompleteMedicineDetails {
+  medicine_name: string;
+  rxcui: string;
+  set_id?: string;
+  generic_name: string;
+  brand_names: string[];
+  active_ingredients: string[];
+  strength: string[];
+  dosage_form: string[];
+  route: string[];
+  manufacturer?: string;
+  description: string;
+  clinical_indications: string;
+  dosage_and_administration: string;
+  side_effects: string;
+  adverse_reactions: string;
+  contraindications: string;
+  warnings: string;
+  precautions: string;
+  drug_interactions: string;
+  clinical_pharmacology: string;
+  mechanism_of_action: string;
+  pharmacodynamics: string;
+  pharmacokinetics: string;
+  pregnancy: string;
+  breastfeeding: string;
+  pediatric_use: string;
+  geriatric_use: string;
+  renal_impairment: string;
+  hepatic_impairment: string;
+  overdose: string;
+  boxed_warning?: string;
+  patient_counseling?: string;
+  how_supplied?: string;
+  sources: SplSourceAttribution[];
+  available_labels: SplLabelOption[];
+  disclaimer: string;
 }
 
 export interface TerminologyCatalogResponse {
@@ -827,6 +883,27 @@ export const api = {
 
     const res = await fetch(`${API_BASE}/normalize/terminologies/${encodeURIComponent(terminology.toLowerCase())}?${qp.toString()}`, { cache: 'no-store' });
     if (!res.ok) throw new Error(`Failed to fetch ${terminology} catalog`);
+    return res.json();
+  },
+
+  async getMedicineDetails(params: { rxcui?: string; name?: string; setId?: string }): Promise<{ success: boolean; data: CompleteMedicineDetails }> {
+    const qp = new URLSearchParams();
+    if (params.rxcui) qp.append('rxcui', params.rxcui);
+    if (params.name) qp.append('name', params.name);
+    if (params.setId) qp.append('setId', params.setId);
+
+    const res = await fetch(`${API_BASE}/normalize/medicine-details?${qp.toString()}`, { cache: 'no-store' });
+    if (!res.ok) throw new Error('Failed to fetch medicine clinical details');
+    return res.json();
+  },
+
+  async getMedicineSpls(params: { rxcui?: string; name?: string }): Promise<{ success: boolean; count: number; data: SplLabelOption[] }> {
+    const qp = new URLSearchParams();
+    if (params.rxcui) qp.append('rxcui', params.rxcui);
+    if (params.name) qp.append('name', params.name);
+
+    const res = await fetch(`${API_BASE}/normalize/medicine-spls?${qp.toString()}`, { cache: 'no-store' });
+    if (!res.ok) throw new Error('Failed to fetch medicine SPL labels');
     return res.json();
   },
 
