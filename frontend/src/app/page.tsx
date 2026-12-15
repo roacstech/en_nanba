@@ -380,15 +380,15 @@ export default function DoctorWorkspacePage() {
             ) : doctorMenu === 'anatomy' ? (
               <AnatomyReferenceCatalog />
             ) : doctorMenu === 'ucum' ? (
-              <TerminologyCatalog terminologyId="ucum" title="UCUM Official Catalog" />
+              <TerminologyCatalog key="ucum" terminologyId="ucum" title="UCUM Official Catalog" />
             ) : doctorMenu === 'atc' ? (
-              <TerminologyCatalog terminologyId="atc" title="ATC Official Catalog" />
+              <TerminologyCatalog key="atc" terminologyId="atc" title="ATC Official Catalog" />
             ) : doctorMenu === 'dicom' ? (
-              <TerminologyCatalog terminologyId="dicom" title="DICOM Official Catalog" />
+              <TerminologyCatalog key="dicom" terminologyId="dicom" title="DICOM Official Catalog" />
             ) : doctorMenu === 'fhir' ? (
-              <TerminologyCatalog terminologyId="fhir" title="FHIR Official Catalog" />
+              <TerminologyCatalog key="fhir" terminologyId="fhir" title="FHIR Official Catalog" />
             ) : doctorMenu === 'procedures' ? (
-              <TerminologyCatalog terminologyId="procedures" title="ICHI Official Catalog" />
+              <TerminologyCatalog key="procedures" terminologyId="procedures" title="ICHI Official Catalog" />
             ) : selectedPatient ? (
               <ClientPocDashboard
                 key={selectedPatient.id}

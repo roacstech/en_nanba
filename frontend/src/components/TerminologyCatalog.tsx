@@ -137,7 +137,13 @@ export const TerminologyCatalog: React.FC<TerminologyCatalogProps> = ({ terminol
 
       setEntries(res.data || []);
       setTotal(res.total || 0);
-      setTotalPages(res.totalPages || 1);
+      const nextTotalPages = res.totalPages || 1;
+      setTotalPages(nextTotalPages);
+      if (res.page && res.page !== page) {
+        setPage(res.page);
+      } else if (page > nextTotalPages) {
+        setPage(nextTotalPages);
+      }
     } catch (err: any) {
       console.error(`Failed to load ${terminologyId} catalog`, err);
       setError(err.message || `Failed to fetch ${terminologyId} data`);

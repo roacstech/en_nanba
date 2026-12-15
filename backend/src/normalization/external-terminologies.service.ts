@@ -1746,12 +1746,17 @@ export class ExternalTerminologiesService implements OnModuleDestroy {
       };
     };
 
+    const browseSearchExpr = '_exists_:openfda.generic_name+AND+_exists_:openfda.rxcui+AND+_exists_:adverse_reactions';
+
     // CASE 1: SEARCH QUERY
     if (query) {
       const localMatches = curatedDataset.filter(d =>
         d.code.toLowerCase().includes(query) ||
         d.display.toLowerCase().includes(query) ||
+        (d.rxNormCui && d.rxNormCui.toLowerCase().includes(query)) ||
         (d.category && d.category.toLowerCase().includes(query)) ||
+        (d.dosageForm && d.dosageForm.toLowerCase().includes(query)) ||
+        (d.route && d.route.toLowerCase().includes(query)) ||
         (d.description && d.description.toLowerCase().includes(query)) ||
         (d.quantity && d.quantity.toLowerCase().includes(query)) ||
         (d.sideEffects && d.sideEffects.toLowerCase().includes(query))
@@ -1759,22 +1764,28 @@ export class ExternalTerminologiesService implements OnModuleDestroy {
 
       try {
         const qEsc = encodeURIComponent(query);
-        const fdaSearchUrl = `https://api.fda.gov/drug/label.json?search=(openfda.generic_name:${qEsc}+OR+openfda.brand_name:${qEsc}+OR+indications_and_usage:${qEsc})+AND+_exists_:openfda.rxcui&limit=${limit}&skip=${(page - 1) * limit}`;
+        const luceneSafe = query.replace(/[+"\\():\[\]{}^~*?!/-]/g, ' ').trim().replace(/\s+/g, ' ');
+        const qQuoted = encodeURIComponent(`"${luceneSafe || query}"`);
+        const fdaQueryExpr = `(openfda.generic_name:${qQuoted}+OR+openfda.brand_name:${qQuoted}+OR+openfda.pharm_class_epc:${qQuoted}+OR+openfda.pharm_class_moa:${qQuoted}+OR+openfda.route:${qQuoted}+OR+openfda.dosage_form:${qQuoted}+OR+indications_and_usage:${qQuoted})+AND+_exists_:openfda.rxcui`;
         const rxNavUrl = `https://rxnav.nlm.nih.gov/REST/drugs.json?name=${qEsc}`;
 
-        const [fdaRes, rxRes] = await Promise.allSettled([
-          fetch(fdaSearchUrl, { signal: AbortSignal.timeout(3500) }),
+        const [fdaResult, rxRes] = await Promise.allSettled([
+          this.fetchOpenFdaWindow(fdaQueryExpr, page, limit, 3500),
           fetch(rxNavUrl, { signal: AbortSignal.timeout(3000) }),
         ]);
 
         const liveEntries: TerminologyEntry[] = [];
+        const fdaOnlyEntries: TerminologyEntry[] = [];
         let fdaTotal = localMatches.length;
+        let effectivePage = page;
 
-        if (fdaRes.status === 'fulfilled' && fdaRes.value.ok) {
-          const fdaData = await fdaRes.value.json();
-          fdaTotal = (fdaData.meta?.results?.total || 0) + localMatches.length;
-          for (const item of fdaData.results || []) {
-            liveEntries.push(mapFdaItem(item));
+        if (fdaResult.status === 'fulfilled' && fdaResult.value) {
+          fdaTotal = fdaResult.value.total;
+          effectivePage = fdaResult.value.effectivePage;
+          for (const item of fdaResult.value.results) {
+            const mapped = mapFdaItem(item);
+            liveEntries.push(mapped);
+            fdaOnlyEntries.push(mapped);
           }
         }
 
@@ -1843,26 +1854,34 @@ export class ExternalTerminologiesService implements OnModuleDestroy {
           }
         }
 
-        const paginated = merged.slice((page - 1) * limit, page * limit);
+        const effectiveTotal = Math.max(merged.length, fdaTotal);
+        const totalPages = Math.max(1, Math.ceil(effectiveTotal / limit));
+        const safePage = Math.min(effectivePage, totalPages);
+        const paginated = safePage === 1
+          ? merged.slice(0, limit)
+          : (fdaOnlyEntries.length > 0 ? fdaOnlyEntries.slice(0, limit) : merged.slice((safePage - 1) * limit, safePage * limit));
+
         return {
           success: true,
-          total: Math.max(merged.length, fdaTotal),
-          page,
+          total: effectiveTotal,
+          page: safePage,
           limit,
-          totalPages: Math.max(1, Math.ceil(Math.max(merged.length, fdaTotal) / limit)),
+          totalPages,
           query: options.query,
           count: paginated.length,
           data: paginated,
         };
       } catch (err: any) {
         this.logger.warn(`Search medicine API failed (${err.message}), using local dataset.`);
-        const paginated = localMatches.slice((page - 1) * limit, page * limit);
+        const fallbackTotalPages = Math.max(1, Math.ceil(localMatches.length / limit));
+        const safePage = Math.min(page, fallbackTotalPages);
+        const paginated = localMatches.slice((safePage - 1) * limit, safePage * limit);
         return {
           success: true,
           total: localMatches.length,
-          page,
+          page: safePage,
           limit,
-          totalPages: Math.max(1, Math.ceil(localMatches.length / limit)),
+          totalPages: fallbackTotalPages,
           query: options.query,
           count: paginated.length,
           data: paginated,
@@ -1870,23 +1889,25 @@ export class ExternalTerminologiesService implements OnModuleDestroy {
       }
     }
 
-    // CASE 2: BROWSE ALL MEDICINES (Live openFDA pagination with 35,000+ FDA medicines)
+    // CASE 2: BROWSE ALL MEDICINES (Live openFDA pagination across all 36,000+ records via bidirectional sort)
     try {
-      const skip = (page - 1) * limit;
-      const fdaUrl = `https://api.fda.gov/drug/label.json?search=_exists_:openfda.generic_name+AND+_exists_:openfda.rxcui+AND+_exists_:adverse_reactions&limit=${limit}&skip=${skip}`;
-      const fdaRes = await fetch(fdaUrl, { signal: AbortSignal.timeout(4500) });
+      const fdaResult = await this.fetchOpenFdaWindow(
+        browseSearchExpr,
+        page,
+        limit,
+        4500,
+        this.cachedOpenFdaTotal || undefined
+      );
 
-      if (fdaRes.ok) {
-        const fdaData = await fdaRes.json();
-        const total = (fdaData.meta?.results?.total || 35763) + curatedDataset.length;
-        const liveEntries: TerminologyEntry[] = [];
-
-        for (const item of fdaData.results || []) {
-          liveEntries.push(mapFdaItem(item));
-        }
+      if (fdaResult && fdaResult.total > 0) {
+        this.cachedOpenFdaTotal = fdaResult.total;
+        const total = fdaResult.total;
+        const totalPages = Math.max(1, Math.ceil(total / limit));
+        const effectivePage = Math.min(fdaResult.effectivePage, totalPages);
+        const liveEntries: TerminologyEntry[] = fdaResult.results.map(mapFdaItem);
 
         let pageData: TerminologyEntry[] = [];
-        if (page === 1) {
+        if (effectivePage === 1) {
           const seen = new Set<string>();
           for (const item of [...curatedDataset, ...liveEntries]) {
             const key = item.display.toLowerCase();
@@ -1903,9 +1924,9 @@ export class ExternalTerminologiesService implements OnModuleDestroy {
         return {
           success: true,
           total,
-          page,
+          page: effectivePage,
           limit,
-          totalPages: Math.max(1, Math.ceil(total / limit)),
+          totalPages,
           count: pageData.length,
           data: pageData,
         };
@@ -1914,17 +1935,97 @@ export class ExternalTerminologiesService implements OnModuleDestroy {
       this.logger.warn(`Live openFDA browse failed (${err.message}). Using local clinical dataset.`);
     }
 
-    // Fallback: curated local dataset
-    const startIndex = (page - 1) * limit;
+    // Fallback: curated local dataset (clamp page to valid range)
+    const fallbackTotalPages = Math.max(1, Math.ceil(curatedDataset.length / limit));
+    const safePage = Math.min(page, fallbackTotalPages);
+    const startIndex = (safePage - 1) * limit;
     const paginated = curatedDataset.slice(startIndex, startIndex + limit);
     return {
       success: true,
       total: curatedDataset.length,
-      page,
+      page: safePage,
       limit,
-      totalPages: Math.max(1, Math.ceil(curatedDataset.length / limit)),
+      totalPages: fallbackTotalPages,
       count: paginated.length,
       data: paginated,
+    };
+  }
+
+  private cachedOpenFdaTotal = 0;
+
+  /**
+   * Fetches any openFDA page — including pages past openFDA's 25,000 `skip` limit —
+   * by switching to `sort=effective_time:desc` and slicing from the end when `skip >= 25,000`.
+   */
+  private async fetchOpenFdaWindow(
+    searchExpr: string,
+    reqPage: number,
+    limit: number,
+    timeoutMs: number,
+    knownTotal?: number,
+  ): Promise<{ total: number; effectivePage: number; results: any[] } | null> {
+    const OPENFDA_MAX_SKIP = 25000;
+    const requestedSkip = (reqPage - 1) * limit;
+
+    if (requestedSkip < OPENFDA_MAX_SKIP) {
+      const url = `https://api.fda.gov/drug/label.json?search=${searchExpr}&sort=effective_time:asc&limit=${limit}&skip=${requestedSkip}`;
+      const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+      if (!res.ok) return null;
+      const data = await res.json();
+      const total = data.meta?.results?.total || 0;
+      return {
+        total,
+        effectivePage: reqPage,
+        results: data.results || [],
+      };
+    }
+
+    // Deep page (skip >= 25,000): resolve total count first if not cached
+    let rawTotal = knownTotal || 0;
+    if (!rawTotal) {
+      const probeRes = await fetch(
+        `https://api.fda.gov/drug/label.json?search=${searchExpr}&limit=1`,
+        { signal: AbortSignal.timeout(timeoutMs) },
+      );
+      if (!probeRes.ok) return null;
+      const probeData = await probeRes.json();
+      rawTotal = probeData.meta?.results?.total || 0;
+    }
+    if (!rawTotal) return null;
+
+    const totalPages = Math.max(1, Math.ceil(rawTotal / limit));
+    const effectivePage = Math.min(reqPage, totalPages);
+    const effectiveSkip = (effectivePage - 1) * limit;
+
+    if (effectiveSkip < OPENFDA_MAX_SKIP) {
+      const url = `https://api.fda.gov/drug/label.json?search=${searchExpr}&sort=effective_time:asc&limit=${limit}&skip=${effectiveSkip}`;
+      const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+      if (!res.ok) return null;
+      const data = await res.json();
+      return {
+        total: data.meta?.results?.total || rawTotal,
+        effectivePage,
+        results: data.results || [],
+      };
+    }
+
+    const remaining = Math.max(0, rawTotal - effectiveSkip);
+    const fetchLimit = Math.min(limit, remaining);
+    const reverseSkip = Math.max(0, rawTotal - effectiveSkip - fetchLimit);
+
+    if (fetchLimit <= 0 || reverseSkip >= OPENFDA_MAX_SKIP) {
+      return null;
+    }
+
+    const reverseUrl = `https://api.fda.gov/drug/label.json?search=${searchExpr}&sort=effective_time:desc&limit=${fetchLimit}&skip=${reverseSkip}`;
+    const res = await fetch(reverseUrl, { signal: AbortSignal.timeout(timeoutMs) });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const results = Array.isArray(data.results) ? [...data.results].reverse() : [];
+    return {
+      total: data.meta?.results?.total || rawTotal,
+      effectivePage,
+      results,
     };
   }
 
@@ -3281,6 +3382,10 @@ export class ExternalTerminologiesService implements OnModuleDestroy {
         return `(preferred_term ILIKE '%ovary%' OR preferred_term ILIKE '%uter%' OR preferred_term ILIKE '%testis%' OR preferred_term ILIKE '%prostate%' OR preferred_term ILIKE '%fallopian%' OR preferred_term ILIKE '%epididymis%' OR preferred_term ILIKE '%cervix%' OR preferred_term ILIKE '%placenta%' OR preferred_term ILIKE '%vulva%' OR preferred_term ILIKE '%penis%')`;
       case 'ORG':
         return `(preferred_term ILIKE '%tissue%' OR preferred_term ILIKE '%cell%' OR preferred_term ILIKE '%membrane%' OR preferred_term ILIKE '%structure%')`;
+      case 'METAB':
+        return `(preferred_term ILIKE '%adipose%' OR preferred_term ILIKE '%metab%' OR preferred_term ILIKE '%glycogen%' OR preferred_term ILIKE '%lipid%' OR preferred_term ILIKE '%mitochond%' OR preferred_term ILIKE '%liver%' OR preferred_term ILIKE '%pancrea%' OR preferred_term ILIKE '%intestin%')`;
+      case 'DEV':
+        return `(preferred_term ILIKE '%embryo%' OR preferred_term ILIKE '%fetal%' OR preferred_term ILIKE '%fetus%' OR preferred_term ILIKE '%placenta%' OR preferred_term ILIKE '%umbilical%' OR preferred_term ILIKE '%yolk%' OR preferred_term ILIKE '%amnion%' OR preferred_term ILIKE '%chorion%' OR preferred_term ILIKE '%blast%' OR preferred_term ILIKE '%somite%' OR preferred_term ILIKE '%neural tube%')`;
       default:
         return null;
     }
