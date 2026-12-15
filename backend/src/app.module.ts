@@ -1,6 +1,5 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
-import { ScheduleModule } from '@nestjs/schedule';
 import { AppController } from './app.controller';
 import { DatabaseModule } from './database/database.module';
 import { NormalizationModule } from './normalization/normalization.module';
@@ -14,7 +13,6 @@ import { PatientModule } from './patient/patient.module';
       isGlobal: true,
       envFilePath: ['.env', '../.env'],
     }),
-    ScheduleModule.forRoot(),
     DatabaseModule,
     NormalizationModule,
     GraphModule,

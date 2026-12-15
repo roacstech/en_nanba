@@ -1,5 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
-import { Cron, CronExpression } from '@nestjs/schedule';
+import { Injectable, Logger, OnModuleInit, OnModuleDestroy } from '@nestjs/common';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -16,25 +15,49 @@ export interface SyncRunSummary {
 }
 
 @Injectable()
-export class TerminologySyncService {
+export class TerminologySyncService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(TerminologySyncService.name);
   private isSyncing = false;
   private lastSyncSummary: SyncRunSummary | null = null;
+  private dailyTimer: NodeJS.Timeout | null = null;
 
   constructor(private readonly postgres: PostgresService) {}
 
-  private computeHash(payload: any): string {
-    return crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+  onModuleInit() {
+    this.scheduleNextDailySync();
+  }
+
+  onModuleDestroy() {
+    if (this.dailyTimer) {
+      clearTimeout(this.dailyTimer);
+      this.dailyTimer = null;
+    }
   }
 
   /**
-   * Automated Daily Sync at 2:00 AM every day.
-   * Detects alterations in external APIs via SHA-256 content_hash and updates PostgreSQL.
+   * Schedules the next daily sync at 02:00 AM local server time using native Node timers
+   * (100% CommonJS & Node 20 compatible).
    */
-  @Cron(CronExpression.EVERY_DAY_AT_2AM)
-  async handleDailyCron() {
-    this.logger.log('Starting scheduled 2:00 AM daily terminology sync...');
-    await this.runDailySync();
+  private scheduleNextDailySync() {
+    const now = new Date();
+    const next2Am = new Date(now);
+    next2Am.setHours(2, 0, 0, 0);
+    if (next2Am.getTime() <= now.getTime()) {
+      next2Am.setDate(next2Am.getDate() + 1);
+    }
+    const delayMs = next2Am.getTime() - now.getTime();
+    this.dailyTimer = setTimeout(async () => {
+      this.logger.log('Starting scheduled 2:00 AM daily terminology sync...');
+      await this.runDailySync().catch(err => this.logger.error(`Daily sync error: ${err.message}`));
+      this.scheduleNextDailySync();
+    }, delayMs);
+    if (this.dailyTimer.unref) {
+      this.dailyTimer.unref();
+    }
+  }
+
+  private computeHash(payload: any): string {
+    return crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
   }
 
   async runDailySync(): Promise<SyncRunSummary> {
