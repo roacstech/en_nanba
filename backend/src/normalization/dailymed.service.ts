@@ -1,7 +1,9 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { XMLParser } from 'fast-xml-parser';
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import { PostgresService } from '../database/postgres.service';
 
 export interface SplSourceAttribution {
   source: 'DailyMed' | 'openFDA' | 'RxNorm';
@@ -64,7 +66,7 @@ export class DailyMedService {
   private readonly cacheDir: string;
   private readonly xmlParser: XMLParser;
 
-  constructor() {
+  constructor(private readonly postgres: PostgresService) {
     this.cacheDir = path.resolve(process.cwd(), 'cache', 'dailymed');
     try {
       if (!fs.existsSync(this.cacheDir)) {
@@ -594,6 +596,13 @@ export class DailyMedService {
       return this.memoryCache.get(cacheKey)!;
     }
 
+    // Check PostgreSQL sync_dailymed_cache first
+    const dbCached = await this.postgres.getTerminologyCache<CompleteMedicineDetails>('dailymed', cacheKey);
+    if (dbCached?.data) {
+      this.memoryCache.set(cacheKey, dbCached.data);
+      return dbCached.data;
+    }
+
     // Step 1: Get available DailyMed SPL labels
     let splList: SplLabelOption[] = [];
     if (targetSetId) {
@@ -728,6 +737,10 @@ export class DailyMedService {
     }
 
     this.memoryCache.set(cacheKey, result);
+    if (result.set_id) {
+      const hash = crypto.createHash('sha256').update(JSON.stringify(result)).digest('hex');
+      this.postgres.upsertTerminologyCache('dailymed', cacheKey, result, hash).catch(() => {});
+    }
     return result;
   }
 

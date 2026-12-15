@@ -1,6 +1,7 @@
 import { Controller, Post, Get, Body, Query, Param } from '@nestjs/common';
 import { NormalizationService } from './normalization.service';
 import { ExternalTerminologiesService } from './external-terminologies.service';
+import { TerminologySyncService } from './terminology-sync.service';
 import { IngestTextDto, IngestFhirDto, NormalizeQueryDto } from '../common/dto/clinical.dto';
 
 @Controller(['api', ''])
@@ -8,6 +9,7 @@ export class NormalizationController {
   constructor(
     private readonly normalizationService: NormalizationService,
     private readonly externalTerminologies: ExternalTerminologiesService,
+    private readonly terminologySync: TerminologySyncService,
   ) {}
 
   @Post('ingest/text')
@@ -306,5 +308,15 @@ export class NormalizationController {
   @Post('normalize/validate-fhir')
   async validateFhir(@Body('fhirBundle') fhirBundle: any) {
     return this.externalTerminologies.validateFhirBundle(fhirBundle);
+  }
+
+  @Get('normalize/sync/status')
+  async getSyncStatus() {
+    return this.terminologySync.getSyncStatus();
+  }
+
+  @Post('normalize/sync/run')
+  async runManualSync() {
+    return this.terminologySync.runDailySync();
   }
 }
