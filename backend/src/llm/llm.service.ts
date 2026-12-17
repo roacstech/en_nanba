@@ -57,9 +57,11 @@ export class LlmService {
   async generateClinicalReasoning(prompt: string, systemInstruction: string): Promise<string> {
     this.logger.log(`Calling in-house nanba-clinical model for live clinical reasoning...`);
     try {
+      const maxTokens = Number(this.configService.get<string>('LLM_MAX_TOKENS', '700')) || 700;
       const response = await this.client.chat.completions.create({
         model: this.modelName,
         temperature: 0.1, // Strict factual adherence, zero guessing
+        max_tokens: maxTokens,
         response_format: { type: 'json_object' },
         messages: [
           { role: 'system', content: systemInstruction },

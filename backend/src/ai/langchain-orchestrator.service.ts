@@ -99,6 +99,7 @@ CRITICAL INSTRUCTION: You MUST return a single, valid, strictly formatted JSON o
   "safetyRiskLevel": "CRITICAL"|"HIGH"|"MODERATE"|"LOW",
   "validationTimestamp": string
 }
+Keep every string concise (1 short sentence), with at most 2 differentialDiagnoses, 2 evidenceCitations, and 2 items per recommendedPlan array.
 Do NOT include any markdown backticks or commentary outside the JSON.`;
 
     const promptPayload = `
