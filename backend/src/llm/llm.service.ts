@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import OpenAI from 'openai';
 import { MedicalCode, TerminologySystem } from '../common/interfaces/clinical.interface';
@@ -28,13 +28,16 @@ export class LlmService {
     this.baseUrl = this.configService.get<string>('LLM_BASE_URL', 'http://localhost:11434/v1');
     this.modelName = this.configService.get<string>('LLM_MODEL', 'nanba-clinical');
 
-    // Connects to your local Ollama on localhost:11434 with zero GPU & zero cloud bills
+    // Connects to your local/VPS Ollama with explicit timeout (<30s proxy limit) and no long retry loops
+    const timeoutMs = Number(this.configService.get<string>('LLM_TIMEOUT_MS', '20000')) || 20000;
     this.client = new OpenAI({
       baseURL: this.baseUrl,
       apiKey: 'ollama-inhouse',
+      timeout: timeoutMs,
+      maxRetries: 0,
     });
 
-    this.logger.log(`In-House LLM Service initialized [Model: ${this.modelName}, Endpoint: ${this.baseUrl}]`);
+    this.logger.log(`In-House LLM Service initialized [Model: ${this.modelName}, Endpoint: ${this.baseUrl}, Timeout: ${timeoutMs}ms]`);
   }
 
   isLiveApiConfigured(): boolean {
@@ -71,7 +74,9 @@ export class LlmService {
       return output;
     } catch (err: any) {
       this.logger.error(`Ollama execution failed: ${err.message}`);
-      throw new Error(`In-House LLM (nanba-clinical) is unreachable or failed: ${err.message}`);
+      throw new ServiceUnavailableException(
+        `In-House LLM (${this.modelName}) at ${this.baseUrl} is unreachable or timed out: ${err.message}`,
+      );
     }
   }
 
@@ -124,7 +129,9 @@ Return a strictly valid JSON object with an "entities" array:
       return [];
     } catch (err: any) {
       this.logger.error(`AI extraction via Ollama failed: ${err.message}`);
-      throw new Error(`In-House LLM extraction failed: ${err.message}`);
+      throw new ServiceUnavailableException(
+        `In-House LLM (${this.modelName}) extraction failed: ${err.message}`,
+      );
     }
   }
 
@@ -165,7 +172,9 @@ Return the top 5 most clinically relevant matches as a JSON object with a "resul
       return [];
     } catch (err: any) {
       this.logger.error(`AI Terminology search failed: ${err.message}`);
-      throw new Error(`In-House LLM terminology search failed: ${err.message}`);
+      throw new ServiceUnavailableException(
+        `In-House LLM (${this.modelName}) terminology search failed: ${err.message}`,
+      );
     }
   }
 }

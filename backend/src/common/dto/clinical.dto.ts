@@ -101,10 +101,19 @@ export class ClinicalDecisionDto {
 }
 
 export class RunReasoningDto {
+  @ApiProperty({
+    description: 'Patient ID whose profile and clinical graph will be analyzed',
+    example: 'P-1005',
+  })
   @IsString()
   @IsNotEmpty()
   patientId: string;
 
+  @ApiProperty({
+    description: 'Optional encounter note to analyze alongside stored patient history',
+    example: 'Patient reports dizziness; BP 120/80 mmHg, HbA1c 8.2%.',
+    required: false,
+  })
   @IsString()
   @IsOptional()
   clinicalNote?: string;
