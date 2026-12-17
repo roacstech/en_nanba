@@ -254,8 +254,80 @@ export class PostgresService implements OnModuleInit, OnModuleDestroy {
           details JSONB,
           timestamp TIMESTAMPTZ DEFAULT NOW()
         );
+
+        CREATE TABLE IF NOT EXISTS sync_dicom_cache (
+          record_key VARCHAR(255) PRIMARY KEY,
+          data JSONB NOT NULL,
+          content_hash VARCHAR(64) NOT NULL,
+          last_synced_at TIMESTAMPTZ DEFAULT NOW(),
+          updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_ucum_cache (
+          record_key VARCHAR(255) PRIMARY KEY,
+          data JSONB NOT NULL,
+          content_hash VARCHAR(64) NOT NULL,
+          last_synced_at TIMESTAMPTZ DEFAULT NOW(),
+          updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_loinc_cache (
+          record_key VARCHAR(255) PRIMARY KEY,
+          data JSONB NOT NULL,
+          content_hash VARCHAR(64) NOT NULL,
+          last_synced_at TIMESTAMPTZ DEFAULT NOW(),
+          updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_dailymed_cache (
+          record_key VARCHAR(255) PRIMARY KEY,
+          data JSONB NOT NULL,
+          content_hash VARCHAR(64) NOT NULL,
+          last_synced_at TIMESTAMPTZ DEFAULT NOW(),
+          updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_icd11_cache (
+          record_key VARCHAR(255) PRIMARY KEY,
+          data JSONB NOT NULL,
+          content_hash VARCHAR(64) NOT NULL,
+          last_synced_at TIMESTAMPTZ DEFAULT NOW(),
+          updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_niddk_cache (
+          record_key VARCHAR(255) PRIMARY KEY,
+          data JSONB NOT NULL,
+          content_hash VARCHAR(64) NOT NULL,
+          last_synced_at TIMESTAMPTZ DEFAULT NOW(),
+          updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_nice_cache (
+          record_key VARCHAR(255) PRIMARY KEY,
+          data JSONB NOT NULL,
+          content_hash VARCHAR(64) NOT NULL,
+          last_synced_at TIMESTAMPTZ DEFAULT NOW(),
+          updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_fhir_cache (
+          record_key VARCHAR(255) PRIMARY KEY,
+          data JSONB NOT NULL,
+          content_hash VARCHAR(64) NOT NULL,
+          last_synced_at TIMESTAMPTZ DEFAULT NOW(),
+          updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_procedures_cache (
+          record_key VARCHAR(255) PRIMARY KEY,
+          data JSONB NOT NULL,
+          content_hash VARCHAR(64) NOT NULL,
+          last_synced_at TIMESTAMPTZ DEFAULT NOW(),
+          updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
       `);
-      this.logger.log('PostgreSQL schema (users, patients, evidence_ledger, clinical_decisions, fhir_bundles, audit_logs) verified.');
+      this.logger.log('PostgreSQL schema (users, patients, evidence_ledger, clinical_decisions, fhir_bundles, audit_logs, sync_*_cache) verified.');
     } catch (e: any) {
       this.logger.error(`Error initializing PostgreSQL schema: ${e.message}`);
     }
@@ -1004,5 +1076,166 @@ export class PostgresService implements OnModuleInit, OnModuleDestroy {
 
   getAuditLogs() {
     return this.inMemoryAuditLogs;
+  }
+
+  private getSyncTableName(source: string): string {
+    const tableMap: Record<string, string> = {
+      dicom: 'sync_dicom_cache',
+      ucum: 'sync_ucum_cache',
+      loinc: 'sync_loinc_cache',
+      dailymed: 'sync_dailymed_cache',
+      icd11: 'sync_icd11_cache',
+      niddk: 'sync_niddk_cache',
+      nice: 'sync_nice_cache',
+      fhir: 'sync_fhir_cache',
+      procedures: 'sync_procedures_cache',
+    };
+    const table = tableMap[source.toLowerCase()];
+    if (!table) {
+      throw new Error(`Unsupported terminology sync source: ${source}`);
+    }
+    return table;
+  }
+
+  // Terminology Sync Cache Methods (Separate table per API)
+  async upsertTerminologyCache(
+    source: string,
+    recordKey: string,
+    data: any,
+    contentHash: string,
+  ): Promise<{ changed: boolean }> {
+    if (!this.isConnected || !this.pool) {
+      return { changed: false };
+    }
+    try {
+      const table = this.getSyncTableName(source);
+      const existing = await this.pool.query(
+        `SELECT content_hash FROM ${table} WHERE record_key = $1`,
+        [recordKey],
+      );
+      if (existing.rows.length > 0 && existing.rows[0].content_hash === contentHash) {
+        await this.pool.query(
+          `UPDATE ${table} SET last_synced_at = NOW() WHERE record_key = $1`,
+          [recordKey],
+        );
+        return { changed: false };
+      }
+
+      await this.pool.query(
+        `INSERT INTO ${table} (record_key, data, content_hash, last_synced_at, updated_at)
+         VALUES ($1, $2, $3, NOW(), NOW())
+         ON CONFLICT (record_key) DO UPDATE SET
+           data = EXCLUDED.data,
+           content_hash = EXCLUDED.content_hash,
+           last_synced_at = NOW(),
+           updated_at = NOW()`,
+        [recordKey, JSON.stringify(data), contentHash],
+      );
+      return { changed: true };
+    } catch (e: any) {
+      this.logger.warn(`Failed to upsert terminology cache (${source}/${recordKey}): ${e.message}`);
+      return { changed: false };
+    }
+  }
+
+  async getTerminologyCache<T = any>(source: string, recordKey: string): Promise<{ data: T; lastSyncedAt: Date } | null> {
+    if (!this.isConnected || !this.pool) return null;
+    try {
+      const table = this.getSyncTableName(source);
+      const res = await this.pool.query(
+        `SELECT data, last_synced_at FROM ${table} WHERE record_key = $1`,
+        [recordKey],
+      );
+      if (res.rows.length === 0) return null;
+      return {
+        data: res.rows[0].data as T,
+        lastSyncedAt: new Date(res.rows[0].last_synced_at),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async getTerminologyCacheBySource(source: string): Promise<Array<{ recordKey: string; data: any; lastSyncedAt: Date }>> {
+    if (!this.isConnected || !this.pool) return [];
+    try {
+      const table = this.getSyncTableName(source);
+      const res = await this.pool.query(
+        `SELECT record_key, data, last_synced_at FROM ${table}`,
+      );
+      return res.rows.map(r => ({
+        recordKey: r.record_key,
+        data: r.data,
+        lastSyncedAt: new Date(r.last_synced_at),
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  async upsertTerminologyCacheBatch(
+    source: string,
+    items: Array<{ recordKey: string; data: any; contentHash: string }>,
+  ): Promise<{ updated: number }> {
+    if (!this.isConnected || !this.pool || items.length === 0) {
+      return { updated: 0 };
+    }
+    try {
+      const table = this.getSyncTableName(source);
+      const chunkSize = 500;
+      let updated = 0;
+
+      for (let i = 0; i < items.length; i += chunkSize) {
+        const chunk = items.slice(i, i + chunkSize);
+        const values: any[] = [];
+        const placeholders: string[] = [];
+        chunk.forEach((item, idx) => {
+          const base = idx * 3;
+          placeholders.push(`($${base + 1}, $${base + 2}, $${base + 3}, NOW(), NOW())`);
+          values.push(item.recordKey, JSON.stringify(item.data), item.contentHash);
+        });
+
+        await this.pool.query(
+          `INSERT INTO ${table} (record_key, data, content_hash, last_synced_at, updated_at)
+           VALUES ${placeholders.join(', ')}
+           ON CONFLICT (record_key) DO UPDATE SET
+             data = EXCLUDED.data,
+             content_hash = EXCLUDED.content_hash,
+             last_synced_at = NOW(),
+             updated_at = NOW()
+           WHERE ${table}.content_hash IS DISTINCT FROM EXCLUDED.content_hash`,
+          values,
+        );
+        updated += chunk.length;
+      }
+      return { updated };
+    } catch (e: any) {
+      this.logger.warn(`Failed batch upsert for ${source}: ${e.message}`);
+      return { updated: 0 };
+    }
+  }
+
+  async getTerminologySyncStats(): Promise<Array<{ source: string; table: string; count: number; lastSyncedAt: string | null }>> {
+    if (!this.isConnected || !this.pool) return [];
+    const sources = ['dailymed', 'dicom', 'fhir', 'icd11', 'loinc', 'nice', 'niddk', 'procedures', 'ucum'];
+    const stats: Array<{ source: string; table: string; count: number; lastSyncedAt: string | null }> = [];
+    for (const source of sources) {
+      try {
+        const table = this.getSyncTableName(source);
+        const res = await this.pool.query(
+          `SELECT COUNT(*)::int AS count, MAX(last_synced_at) AS last_synced_at FROM ${table}`,
+        );
+        const row = res.rows[0];
+        stats.push({
+          source,
+          table,
+          count: row?.count || 0,
+          lastSyncedAt: row?.last_synced_at?.toISOString?.() || null,
+        });
+      } catch {
+        // Ignore if table not yet initialized
+      }
+    }
+    return stats;
   }
 }

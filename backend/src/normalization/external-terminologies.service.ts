@@ -4,6 +4,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { Pool } from 'pg';
 import { DailyMedService, CompleteMedicineDetails, SplLabelOption } from './dailymed.service';
+import { PostgresService } from '../database/postgres.service';
 import { MEDICAL_DICTIONARIES } from './medical-dictionary.data';
 import { LiveApiCodeMatch } from '../common/interfaces/clinical.interface';
 import { ALL_ICD11_DISEASES, Icd11DiseaseEntry } from './icd11-diseases.data';
@@ -184,6 +185,7 @@ export class ExternalTerminologiesService implements OnModuleDestroy {
   constructor(
     private configService: ConfigService,
     private dailyMedService: DailyMedService,
+    private postgres: PostgresService,
   ) {
     this.initFullIcd11Dataset();
     this.initFoundationDataset();
@@ -1770,8 +1772,8 @@ export class ExternalTerminologiesService implements OnModuleDestroy {
         const rxNavUrl = `https://rxnav.nlm.nih.gov/REST/drugs.json?name=${qEsc}`;
 
         const [fdaResult, rxRes] = await Promise.allSettled([
-          this.fetchOpenFdaWindow(fdaQueryExpr, page, limit, 3500),
-          fetch(rxNavUrl, { signal: AbortSignal.timeout(3000) }),
+          this.fetchOpenFdaWindow(fdaQueryExpr, page, limit, 8000),
+          fetch(rxNavUrl, { signal: AbortSignal.timeout(6000) }),
         ]);
 
         const liveEntries: TerminologyEntry[] = [];
@@ -1832,6 +1834,25 @@ export class ExternalTerminologiesService implements OnModuleDestroy {
           if (!seen.has(key)) {
             seen.add(key);
             merged.push(item);
+          }
+        }
+
+        if (merged.length === 0) {
+          try {
+            const spls = await this.dailyMedService.getSplList(undefined, query);
+            for (const s of spls.slice(0, limit)) {
+              merged.push({
+                code: s.setId.slice(0, 8).toUpperCase(),
+                display: s.title,
+                system: 'DailyMed SPL',
+                category: 'Prescription Pharmaceutical',
+                description: `Official FDA Structured Product Label (DailyMed SET ID: ${s.setId}).`,
+                setId: s.setId,
+                hasFullPrescribingInfo: true,
+              });
+            }
+          } catch (dmErr: any) {
+            this.logger.warn(`DailyMed search fallback failed for ${query}: ${dmErr.message}`);
           }
         }
 
@@ -2049,6 +2070,20 @@ export class ExternalTerminologiesService implements OnModuleDestroy {
     const page = Math.max(1, parseInt(String(options.page || '1'), 10) || 1);
     const limit = Math.max(1, Math.min(200, parseInt(String(options.limit || '50'), 10) || 50));
     const query = (options.query || '').trim().toLowerCase();
+
+    // Read from PostgreSQL sync_dicom_cache first if available
+    if (!this.cachedLiveDicomEntries) {
+      const dbDicom = await this.postgres.getTerminologyCacheBySource('dicom');
+      if (dbDicom.length > 0) {
+        this.cachedLiveDicomEntries = dbDicom.map(r => ({
+          code: String(r.data.id || r.recordKey).toUpperCase(),
+          display: r.data.name || r.recordKey,
+          system: 'NEMA DICOM (PostgreSQL Cache)',
+          category: 'DICOM Composite IOD',
+          description: r.data.description || `Official DICOM Standard Information Object Definition (${r.data.name || r.recordKey}).`,
+        }));
+      }
+    }
 
     const dataset = this.cachedLiveDicomEntries || TERMINOLOGY_DATASETS['dicom'] || [];
 
@@ -2320,6 +2355,26 @@ export class ExternalTerminologiesService implements OnModuleDestroy {
 
     const dataset = TERMINOLOGY_DATASETS[normKey] || [];
     let filtered = [...dataset];
+
+    if (normKey === 'ucum' || normKey === 'loinc') {
+      const dbRows = await this.postgres.getTerminologyCacheBySource(normKey);
+      if (dbRows.length > 0) {
+        const seen = new Set(filtered.map(x => x.code));
+        for (const r of dbRows) {
+          const code = r.data?.code || r.recordKey;
+          if (!seen.has(code)) {
+            filtered.push({
+              code,
+              display: r.data?.display || code,
+              system: normKey === 'ucum' ? 'UCUM (PostgreSQL Cache)' : 'LOINC (PostgreSQL Cache)',
+              category: r.data?.category || (normKey === 'ucum' ? 'Clinical Units' : 'Laboratory Observation'),
+              description: r.data?.description || `Synced ${normKey.toUpperCase()} record: ${r.data?.display || code}`,
+            });
+            seen.add(code);
+          }
+        }
+      }
+    }
 
     if (normKey === 'ucum' && query) {
       try {
