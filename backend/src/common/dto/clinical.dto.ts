@@ -1,4 +1,5 @@
 import { IsString, IsNotEmpty, IsOptional, IsEnum, IsArray, IsEmail } from 'class-validator';
+import { ApiProperty } from '@nestjs/swagger';
 
 export class DoctorLoginDto {
   @IsString()
@@ -107,6 +108,16 @@ export class RunReasoningDto {
   @IsString()
   @IsOptional()
   clinicalNote?: string;
+}
+
+export class MaskPhiDto {
+  @ApiProperty({
+    description: 'Raw clinical note or narrative to de-identify before LLM processing',
+    example: 'Patient Rajesh Kumar (MRN: 45821), email rajesh@example.com, phone +91 98401 23456 presents with Type 2 Diabetes and HbA1c 8.2%.',
+  })
+  @IsString()
+  @IsNotEmpty()
+  text: string;
 }
 
 export class CreatePatientDto {
