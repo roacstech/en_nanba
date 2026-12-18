@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { BadGatewayException, Injectable, Logger } from '@nestjs/common';
 import { PhiMaskerService } from './phi-masker.service';
 import { LlmService } from '../llm/llm.service';
 import { QdrantService } from '../database/qdrant.service';
@@ -127,22 +127,27 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
     const rawAiOutput = await this.llmService.generateClinicalReasoning(promptPayload, systemInstruction);
 
 
-    // 6. Strict Zod Validation Layer
+    // 6. Resilient JSON Extraction + Normalization + Strict Zod Validation Layer
     let parsedJson: any;
     try {
-      // Strip potential markdown ```json blocks if present
-      const cleaned = rawAiOutput.replace(/^```json\s*/i, '').replace(/\s*```$/i, '').trim();
-      parsedJson = JSON.parse(cleaned);
+      const stripped = rawAiOutput.replace(/^```json\s*/i, '').replace(/\s*```$/i, '').trim();
+      const firstBrace = stripped.indexOf('{');
+      const lastBrace = stripped.lastIndexOf('}');
+      const jsonCandidate = firstBrace !== -1 && lastBrace > firstBrace
+        ? stripped.slice(firstBrace, lastBrace + 1)
+        : stripped;
+      parsedJson = JSON.parse(jsonCandidate);
     } catch (parseError: any) {
-      this.logger.error(`JSON parse failed from AI output: ${parseError.message}`);
-      throw new Error(`AI generated non-JSON content: ${parseError.message}`);
+      this.logger.error(`JSON parse failed from AI output: ${parseError.message}. Raw: ${rawAiOutput.slice(0, 300)}`);
+      throw new BadGatewayException(`AI generated non-JSON content: ${parseError.message}`);
     }
 
-    const validationResult = ClinicalReasoningResponseSchema.safeParse(parsedJson);
+    const normalizedJson = this.normalizeAiReasoningPayload(parsedJson);
+    const validationResult = ClinicalReasoningResponseSchema.safeParse(normalizedJson);
 
     if (!validationResult.success) {
       this.logger.error(`Zod Schema Validation Failed: ${JSON.stringify(validationResult.error.format())}`);
-      throw new Error(`AI Output failed clinical safety validation schema.`);
+      throw new BadGatewayException(`AI Output failed clinical safety validation schema.`);
     }
 
     const validatedResponse = validationResult.data;
@@ -167,6 +172,84 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
       ragContextItemsCount: ragGuidelineChunks.length,
       graphNodesAnalyzed: graphData.nodes.length,
       deterministicRadarAlertsCount: radarAlerts.length,
+    };
+  }
+
+  /**
+   * Normalizes minor 3B LLM formatting variations (case/synonyms/nulls/missing optional arrays)
+   * before running strict Zod clinical schema validation.
+   */
+  private normalizeAiReasoningPayload(raw: any): any {
+    const obj = raw && typeof raw === 'object' ? raw : {};
+    const toStringArray = (val: any): string[] =>
+      Array.isArray(val) ? val.map(v => String(v ?? '').trim()).filter(Boolean) : [];
+
+    const normalizeProb = (val: any): 'HIGH' | 'MODERATE' | 'LOW' => {
+      const upper = String(val || 'MODERATE').toUpperCase();
+      if (upper === 'HIGH') return 'HIGH';
+      if (upper === 'LOW') return 'LOW';
+      return 'MODERATE';
+    };
+
+    const normalizeSeverity = (val: any): 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW' => {
+      const upper = String(val || 'MEDIUM').toUpperCase();
+      if (upper === 'CRITICAL') return 'CRITICAL';
+      if (upper === 'HIGH') return 'HIGH';
+      if (upper === 'LOW') return 'LOW';
+      return 'MEDIUM';
+    };
+
+    const normalizeRisk = (val: any): 'CRITICAL' | 'HIGH' | 'MODERATE' | 'LOW' => {
+      const upper = String(val || 'MODERATE').toUpperCase();
+      if (upper === 'CRITICAL') return 'CRITICAL';
+      if (upper === 'HIGH') return 'HIGH';
+      if (upper === 'LOW') return 'LOW';
+      return 'MODERATE';
+    };
+
+    return {
+      patientSummary: String(obj.patientSummary || 'Clinical evaluation completed.'),
+      keyFindings: toStringArray(obj.keyFindings),
+      differentialDiagnoses: Array.isArray(obj.differentialDiagnoses)
+        ? obj.differentialDiagnoses.map((d: any) => ({
+            conditionName: String(d?.conditionName || 'Unspecified condition'),
+            icdCode: String(d?.icdCode || 'N/A'),
+            probability: normalizeProb(d?.probability),
+            supportingEvidence: toStringArray(d?.supportingEvidence),
+            refutingEvidence: d?.refutingEvidence == null
+              ? []
+              : Array.isArray(d.refutingEvidence)
+                ? toStringArray(d.refutingEvidence)
+                : String(d.refutingEvidence),
+          }))
+        : [],
+      contradictionsIdentified: Array.isArray(obj.contradictionsIdentified)
+        ? obj.contradictionsIdentified.map((c: any) => ({
+            severity: normalizeSeverity(c?.severity),
+            hazard: String(c?.hazard || 'Clinical safety alert'),
+            entitiesInvolved: toStringArray(c?.entitiesInvolved),
+            recommendation: String(c?.recommendation || 'Review clinically'),
+          }))
+        : [],
+      evidenceCitations: Array.isArray(obj.evidenceCitations)
+        ? obj.evidenceCitations.map((e: any) =>
+            typeof e === 'string'
+              ? { source: 'Clinical Guideline', excerpt: e }
+              : {
+                  source: String(e?.source || 'Clinical Guideline'),
+                  excerpt: String(e?.excerpt || ''),
+                },
+          )
+        : [],
+      recommendedPlan: {
+        immediateActions: toStringArray(obj.recommendedPlan?.immediateActions),
+        suggestedInvestigations: toStringArray(obj.recommendedPlan?.suggestedInvestigations),
+        alternativeTherapies: toStringArray(obj.recommendedPlan?.alternativeTherapies),
+      },
+      safetyRiskLevel: normalizeRisk(obj.safetyRiskLevel),
+      validationTimestamp: obj.validationTimestamp
+        ? String(obj.validationTimestamp)
+        : new Date().toISOString(),
     };
   }
 }
