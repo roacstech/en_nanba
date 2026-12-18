@@ -1,4 +1,4 @@
-import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import OpenAI from 'openai';
 import { MedicalCode, TerminologySystem } from '../common/interfaces/clinical.interface';
@@ -18,18 +18,19 @@ export interface ExtractedAiEntity {
 }
 
 @Injectable()
-export class LlmService {
+export class LlmService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(LlmService.name);
   private client: OpenAI;
   private readonly modelName: string;
   private readonly baseUrl: string;
+  private keepAliveTimer: NodeJS.Timeout | null = null;
 
   constructor(private configService: ConfigService) {
     this.baseUrl = this.configService.get<string>('LLM_BASE_URL', 'http://localhost:11434/v1');
     this.modelName = this.configService.get<string>('LLM_MODEL', 'nanba-clinical');
 
-    // Connects to your local/VPS Ollama with explicit timeout (<30s proxy limit) and no long retry loops
-    const timeoutMs = Number(this.configService.get<string>('LLM_TIMEOUT_MS', '20000')) || 20000;
+    // Connects to your local/VPS Ollama with explicit timeout and no redundant retries
+    const timeoutMs = Number(this.configService.get<string>('LLM_TIMEOUT_MS', '180000')) || 180000;
     this.client = new OpenAI({
       baseURL: this.baseUrl,
       apiKey: 'ollama-inhouse',
@@ -38,6 +39,36 @@ export class LlmService {
     });
 
     this.logger.log(`In-House LLM Service initialized [Model: ${this.modelName}, Endpoint: ${this.baseUrl}, Timeout: ${timeoutMs}ms]`);
+  }
+
+  onModuleInit() {
+    // Keep nanba-clinical warm in Ollama memory so cold-load never triggers 503 timeouts
+    this.keepModelWarm().catch(() => {});
+    this.keepAliveTimer = setInterval(() => {
+      this.keepModelWarm().catch(() => {});
+    }, 4 * 60 * 1000);
+    this.keepAliveTimer.unref();
+  }
+
+  onModuleDestroy() {
+    if (this.keepAliveTimer) {
+      clearInterval(this.keepAliveTimer);
+      this.keepAliveTimer = null;
+    }
+  }
+
+  private async keepModelWarm(): Promise<void> {
+    const ollamaRoot = this.baseUrl.replace(/\/v1\/?$/, '');
+    try {
+      await fetch(`${ollamaRoot}/api/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: this.modelName, keep_alive: '30m' }),
+        signal: AbortSignal.timeout(45000),
+      });
+    } catch {
+      // Non-fatal warmup attempt
+    }
   }
 
   isLiveApiConfigured(): boolean {
