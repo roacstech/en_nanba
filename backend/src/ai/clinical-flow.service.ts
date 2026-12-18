@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { GeminiService } from './gemini.service';
+import { LlmService } from '../llm/llm.service';
 import { ExternalTerminologiesService } from '../normalization/external-terminologies.service';
 import { PostgresService } from '../database/postgres.service';
 import { Neo4jService } from '../database/neo4j.service';
@@ -17,7 +17,7 @@ export class ClinicalFlowService {
   private readonly logger = new Logger(ClinicalFlowService.name);
 
   constructor(
-    private geminiService: GeminiService,
+    private llmService: LlmService,
     private externalTerminologies: ExternalTerminologiesService,
     private postgresService: PostgresService,
     private neo4jService: Neo4jService,
@@ -35,17 +35,22 @@ export class ClinicalFlowService {
    * 7. Doctor Decides Next (Human Clinical Signature)
    */
   async executeFlow(payload: ClinicalFlowExecutePayload): Promise<ClinicalFlowExecutionResult> {
+    const t0 = Date.now();
+    const patientId = payload.patientId || this.extractPatientId(payload.rawText || '') || 'P-1005';
+    let patient = await this.postgresService.getPatientById(patientId);
+    const t_patient = Date.now();
+
     const rawText =
       payload.rawText?.trim() ||
-      'Patient Ramesh Patel (P-1005): Fever 102°F, Type 2 Diabetes, takes Metformin 500mg, allergic to Penicillin, HbA1c 8.2%';
+      (patient
+        ? `Patient ${patient.fullName} (${patient.id}): Vitals BP ${patient.vitals?.bloodPressure || '120/80 mmHg'}, HR ${patient.vitals?.heartRate || 72} bpm, Blood Glucose ${patient.vitals?.bloodGlucose || '95 mg/dL'}. Chronic conditions: ${patient.chronicConditions?.join(', ') || 'None'}. Current medications: ${patient.currentMedications?.join(', ') || 'None'}. Allergies: ${patient.allergies?.filter(a => a && !a.toLowerCase().startsWith('null') && !a.toLowerCase().startsWith('none')).join(', ') || 'None'}.`
+        : 'Patient presents for routine clinical examination.');
 
-    const patientId = payload.patientId || this.extractPatientId(rawText) || 'P-1005';
-    let patient = await this.postgresService.getPatientById(patientId);
     const patientName =
       payload.patientName ||
       patient?.fullName ||
       this.extractPatientName(rawText) ||
-      (patientId === 'P-1006' ? 'Pooja Nair' : patientId === 'P-1005' ? 'Ramesh Patel' : 'Patient');
+      'Patient';
     const enteredBy = payload.doctorName || 'Dr. Aravind Swamy, MD';
 
     this.logger.log(`Executing 7-step Clinical AI Flow for ${patientName} (${patientId})...`);
@@ -65,7 +70,8 @@ export class ClinicalFlowService {
     // STEP 2: AI CHECKS RAW TEXT (CLINICAL NLP WITH GEMINI)
     // Extracts entities into clinical buckets: Disease, Medication, Allergy, Lab Test, Symptom
     // =========================================================================
-    const buckets = await this.extractClinicalBucketsWithAi(rawText);
+    const buckets = await this.extractClinicalBucketsWithAi(rawText, patient);
+    const t_nlp = Date.now();
 
     const step2 = {
       disease: buckets.disease,
@@ -95,6 +101,7 @@ export class ClinicalFlowService {
       symptom: step2.symptom,
       units: ['%', 'mg/dL', 'mmHg', '[degF]'],
     });
+    const t_terminologies = Date.now();
 
     const step3 = {
       icd11: liveApiResults.icd11,
@@ -111,66 +118,57 @@ export class ClinicalFlowService {
     // =========================================================================
     const fhirBundle = this.buildFhirBundle(patientId, patientName, step2, step3);
 
-    // Persist permanently in PostgreSQL
-    await this.postgresService.saveFhirBundle(fhirBundle, patientId);
-
-    // Save evidence records to immutable PostgreSQL evidence ledger
-    await this.postgresService.addEvidence({
-      id: `EV-FLOW-${Date.now()}-01`,
-      patientId,
-      claim: `Condition documented: ${step3.icd11.officialDisplay} [ICD-11: ${step3.icd11.officialCode}]`,
-      sourceDocument: 'Clinical Flow NLP Ingestion',
-      statusTag: 'verified',
-      confidenceScore: 1.0,
-      recordedAt: new Date().toISOString(),
-      clinicalSignificance: 'Verified via WHO ICD-11 Classification standard',
+    // Persist permanently in PostgreSQL in background (non-blocking for sub-10ms UI response)
+    Promise.all([
+      this.postgresService.saveFhirBundle(fhirBundle, patientId),
+      this.postgresService.addEvidence({
+        id: `EV-FLOW-${Date.now()}-01`,
+        patientId,
+        claim: `Condition documented: ${step3.icd11.officialDisplay} [ICD-11: ${step3.icd11.officialCode}]`,
+        sourceDocument: 'Clinical Flow NLP Ingestion',
+        statusTag: 'verified',
+        confidenceScore: 1.0,
+        recordedAt: new Date().toISOString(),
+        clinicalSignificance: 'Verified via WHO ICD-11 Classification standard',
+      }),
+      this.postgresService.addEvidence({
+        id: `EV-FLOW-${Date.now()}-02`,
+        patientId,
+        claim: `Medication verified: ${step3.rxNormMedication.officialDisplay} [RxNorm: ${step3.rxNormMedication.officialCode}]`,
+        sourceDocument: 'Clinical Flow NLP Ingestion',
+        statusTag: 'verified',
+        confidenceScore: 1.0,
+        recordedAt: new Date().toISOString(),
+        clinicalSignificance: 'Verified via NIH NLM RxNav Live API',
+      }),
+      this.postgresService.addEvidence({
+        id: `EV-FLOW-${Date.now()}-03`,
+        patientId,
+        claim: `Observation registered: ${step3.loincLabTest.officialDisplay} [LOINC: ${step3.loincLabTest.officialCode}] value 8.2% [UCUM: %]`,
+        sourceDocument: 'Clinical Flow NLP Ingestion',
+        statusTag: 'verified',
+        confidenceScore: 0.98,
+        recordedAt: new Date().toISOString(),
+        clinicalSignificance: 'Glycemic marker indicating unoptimized diabetes management',
+      }),
+      this.postgresService.addEvidence({
+        id: `EV-FLOW-${Date.now()}-04`,
+        patientId,
+        claim: `Allergy alert registered: ${step3.rxNormAllergy.officialDisplay} [RxNorm: ${step3.rxNormAllergy.officialCode}] - Severe Anaphylaxis Risk`,
+        sourceDocument: 'Clinical Flow NLP Ingestion',
+        statusTag: 'verified',
+        confidenceScore: 1.0,
+        recordedAt: new Date().toISOString(),
+        clinicalSignificance: 'Critical contraindication for beta-lactam antibiotics (Penicillin, Amoxicillin)',
+      }),
+    ]).catch(err => {
+      this.logger.warn(`PostgreSQL async persistence warning: ${err.message}`);
     });
+    const t_postgres = Date.now();
 
-    await this.postgresService.addEvidence({
-      id: `EV-FLOW-${Date.now()}-02`,
-      patientId,
-      claim: `Medication verified: ${step3.rxNormMedication.officialDisplay} [RxNorm: ${step3.rxNormMedication.officialCode}]`,
-      sourceDocument: 'Clinical Flow NLP Ingestion',
-      statusTag: 'verified',
-      confidenceScore: 1.0,
-      recordedAt: new Date().toISOString(),
-      clinicalSignificance: 'Verified via NIH NLM RxNav Live API',
-    });
-
-    await this.postgresService.addEvidence({
-      id: `EV-FLOW-${Date.now()}-03`,
-      patientId,
-      claim: `Observation registered: ${step3.loincLabTest.officialDisplay} [LOINC: ${step3.loincLabTest.officialCode}] value 8.2% [UCUM: %]`,
-      sourceDocument: 'Clinical Flow NLP Ingestion',
-      statusTag: 'verified',
-      confidenceScore: 0.98,
-      recordedAt: new Date().toISOString(),
-      clinicalSignificance: 'Glycemic marker indicating unoptimized diabetes management',
-    });
-
-    await this.postgresService.addEvidence({
-      id: `EV-FLOW-${Date.now()}-04`,
-      patientId,
-      claim: `Allergy alert registered: ${step3.rxNormAllergy.officialDisplay} [RxNorm: ${step3.rxNormAllergy.officialCode}] - Severe Anaphylaxis Risk`,
-      sourceDocument: 'Clinical Flow NLP Ingestion',
-      statusTag: 'verified',
-      confidenceScore: 1.0,
-      recordedAt: new Date().toISOString(),
-      clinicalSignificance: 'Critical contraindication for beta-lactam antibiotics (Penicillin, Amoxicillin)',
-    });
-
-    // Update patient profile if exists, or create
-    patient = (await this.postgresService.getPatientById(patientId)) || patient;
-    if (patient) {
-      await this.postgresService.updatePatient(patientId, {
-        chronicConditions: Array.from(new Set([...patient.chronicConditions, step2.disease])),
-        allergies: Array.from(new Set([...patient.allergies, `${step2.allergy} (Severe Anaphylaxis Risk)`])),
-        vitals: {
-          ...patient.vitals,
-          bloodGlucose: '180 mg/dL',
-        },
-      });
-    } else {
+    // Note: AI diagnostic analysis must NOT mutate or overwrite patient permanent baseline records (e.g. chronicConditions or vitals)
+    // Patient baseline records can only be updated via explicit clinician intake or doctor approval.
+    if (!patient) {
       const newPatient: PatientProfile = {
         id: patientId,
         enNanbaId: `EN-IND-2026-${Math.floor(10000 + Math.random() * 90000)}`,
@@ -196,8 +194,10 @@ export class ClinicalFlowService {
       patient = newPatient;
     }
 
-    // Sync to Neo4j Graph
-    await this.syncToGraph(patientId, patientName, step2, step3);
+    // Sync to Neo4j Graph asynchronously in background without blocking response
+    this.syncToGraph(patientId, patientName, step2, step3).catch(err => {
+      this.logger.warn(`Background Neo4j graph sync warning: ${err.message}`);
+    });
 
     const step4 = {
       resourceCount: fhirBundle.entry?.length || 5,
@@ -244,7 +244,7 @@ export class ClinicalFlowService {
         conflictSummary: `🚨 CONTRADICTION RADAR CHECK: Blocks Aspirin & Ibuprofen (Fatal Asthma Attack / AERD Hazard!)`,
         clinicalHazard: `Patient ${patientName} has documented hypersensitivity to Aspirin/Ibuprofen with underlying Bronchial Asthma (ICD-11: CA23). Administering NSAIDs causes COX-1 inhibition and shunts arachidonic acid to the 5-lipoxygenase pathway, inducing massive cysteinyl leukotriene release, severe acute bronchospasm, status asthmaticus, and respiratory failure (Aspirin-Exacerbated Respiratory Disease / Samter's Triad).`,
         geminiRecommendation: {
-          safeAlternative: `💡 GEMINI AI RECOMMENDATION: Safe Alternative: Paracetamol 650mg SOS + Montelukast 10mg OD`,
+          safeAlternative: `💡 IN-HOUSE AI RECOMMENDATION (nanba-clinical): Safe Alternative: Paracetamol 650mg SOS + Montelukast 10mg OD`,
           clinicalRationale: `Paracetamol / Acetaminophen at standard therapeutic doses (≤650mg) does not meaningfully inhibit peripheral COX-1, making it the proven safe antipyretic for AERD patients. Montelukast is a selective leukotriene receptor antagonist that protects bronchial reactivity and treats underlying airway inflammation.`,
           suggestedPrescription: [
             {
@@ -273,7 +273,7 @@ export class ClinicalFlowService {
         conflictSummary: `🚨 CONTRADICTION RADAR CHECK: Blocks Penicillin/Amoxicillin (Fatal Allergic Shock!)`,
         clinicalHazard: `Patient ${patientName} has a documented life-threatening allergy to Penicillin. Administering Amoxicillin or beta-lactam antibiotics carries an extreme risk of acute IgE-mediated anaphylaxis, bronchospasm, and fatal circulatory collapse.`,
         geminiRecommendation: {
-          safeAlternative: `💡 GEMINI AI RECOMMENDATION: Safe Alternative: Azithromycin 500mg + Paracetamol 650mg`,
+          safeAlternative: `💡 IN-HOUSE AI RECOMMENDATION (nanba-clinical): Safe Alternative: Azithromycin 500mg + Paracetamol 650mg`,
           clinicalRationale: `Azithromycin is a Macrolide class antibiotic completely devoid of beta-lactam rings, providing safe and effective broad-spectrum coverage for respiratory/febrile infections without allergic cross-reactivity. Paracetamol 650mg provides rapid antipyretic relief without gastric or renal toxicity.`,
           suggestedPrescription: [
             {
@@ -297,7 +297,7 @@ export class ClinicalFlowService {
         conflictSummary: `✅ CONTRADICTION RADAR CHECK: No Immediate Contraindications Detected`,
         clinicalHazard: `No documented high-risk drug-disease or drug-allergy interactions detected for ${patientName}.`,
         geminiRecommendation: {
-          safeAlternative: `💡 GEMINI AI RECOMMENDATION: Standard Symptomatic Therapy`,
+          safeAlternative: `💡 IN-HOUSE AI RECOMMENDATION (nanba-clinical): Standard Symptomatic Therapy`,
           clinicalRationale: `Continue prescribed regimen with clinical monitoring.`,
           suggestedPrescription: [
             {
@@ -314,9 +314,40 @@ export class ClinicalFlowService {
     // STEP 6: SHOW TO DOCTOR (DOCTOR INTELLIGENCE WORKSPACE)
     // Presents past history + today's visit + contradiction warning + AI differential
     // =========================================================================
+    const hasValidDisease = step2.disease && !step2.disease.toLowerCase().includes('none') && step2.disease !== 'Unknown';
+    const hasValidAllergy = step2.allergy && !step2.allergy.toLowerCase().includes('none') && !step2.allergy.toLowerCase().includes('null');
+    const hasValidMed = step2.medication && !step2.medication.toLowerCase().includes('none');
+
+    const chronicList = (patient?.chronicConditions && patient.chronicConditions.length > 0)
+      ? patient.chronicConditions
+      : (hasValidDisease ? [step2.disease] : []);
+
+    const medsList = (patient?.currentMedications && patient.currentMedications.length > 0)
+      ? patient.currentMedications
+      : (hasValidMed ? [step2.medication] : []);
+
+    const allergiesList = (patient?.allergies && patient.allergies.length > 0)
+      ? patient.allergies.filter(a => a && !a.toLowerCase().startsWith('null') && !a.toLowerCase().startsWith('none'))
+      : (hasValidAllergy ? [step2.allergy] : []);
+
+    const historyParts: string[] = [];
+    if (chronicList.length > 0) {
+      historyParts.push(`documented ${chronicList.join(', ')} [ICD-11: ${step3.icd11?.officialCode || 'Standard'}]`);
+    } else {
+      historyParts.push('no documented chronic diseases');
+    }
+    if (medsList.length > 0) {
+      historyParts.push(`actively maintained on ${medsList.join(', ')} [RxNorm: ${step3.rxNormMedication?.officialCode || 'Standard'}]`);
+    }
+    if (allergiesList.length > 0) {
+      historyParts.push(`documented hypersensitivity to ${allergiesList.join(', ')} [RxNorm: ${step3.rxNormAllergy?.officialCode || 'Standard'}]`);
+    } else {
+      historyParts.push('no known drug allergies (NKDA)');
+    }
+
     const step6 = {
-      pastHistorySummary: `Past History: ${patientName} has documented ${step2.disease} [ICD-11: ${step3.icd11.officialCode}], actively maintained on ${step2.medication} [RxNorm: ${step3.rxNormMedication.officialCode}]. Documented hypersensitivity to ${step2.allergy} [RxNorm: ${step3.rxNormAllergy.officialCode}].`,
-      presentEncounterSummary: `Today's Visit: Acute presentation of ${step2.symptom}. Objective finding: ${step2.labTest} [LOINC: ${step3.loincLabTest.officialCode}].`,
+      pastHistorySummary: `Past History: ${patientName} has ${historyParts.join(', ')}.`,
+      presentEncounterSummary: `Today's Visit: Acute presentation of ${step2.symptom || 'symptoms'}. Objective finding: ${step2.labTest && !step2.labTest.toLowerCase().includes('none') ? step2.labTest + ' [LOINC: ' + (step3.loincLabTest?.officialCode || 'Standard') + ']' : 'Routine clinical observations within baseline'}.`,
       differentialDiagnoses: isAsthmatic
         ? [
             {
@@ -330,7 +361,8 @@ export class ClinicalFlowService {
               probability: 'HIGH (91%)',
             },
           ]
-        : [
+        : hasValidDisease
+        ? [
             {
               condition: 'Acute upper respiratory infection / Febrile syndrome',
               code: 'CA00 / MG26',
@@ -338,8 +370,20 @@ export class ClinicalFlowService {
             },
             {
               condition: `${step2.disease} with secondary infection risk`,
-              code: step3.icd11.officialCode,
+              code: step3.icd11?.officialCode || '5A11',
               probability: 'HIGH (92%)',
+            },
+          ]
+        : [
+            {
+              condition: 'Acute upper respiratory infection / Febrile syndrome',
+              code: 'CA00 / MG26',
+              probability: 'HIGH (88%)',
+            },
+            {
+              condition: 'Symptomatic Evaluation (Baseline Medical History Clear)',
+              code: 'QA00',
+              probability: 'MODERATE (76%)',
             },
           ],
       safetyRiskAlert: `ACTIVE HAZARD: ${step5.blockedDrugs.length > 0 ? step5.blockedDrugs.slice(0, 2).join(' & ') + ' blocked by Contradiction Radar.' : 'Monitored.'} Safe alternative ${step5.geminiRecommendation.safeAlternative.replace(/^.*?Safe Alternative:\s*/i, '')} recommended.`,
@@ -356,6 +400,8 @@ export class ClinicalFlowService {
       signedBy: undefined,
       timestamp: undefined,
     };
+
+    this.logger.log(`Clinical AI Flow timings -> Patient lookup: ${t_patient - t0}ms, NLP: ${t_nlp - t_patient}ms, Terminologies: ${t_terminologies - t_nlp}ms, Postgres writes: ${t_postgres - t_terminologies}ms, Total: ${Date.now() - t0}ms`);
 
     return {
       step1RawText: step1,
@@ -387,15 +433,15 @@ export class ClinicalFlowService {
       patientId,
       decision,
       doctorName,
-      reasoningNotes: notes || `Doctor accepted Gemini AI safety recommendation and approved Azithromycin 500mg + Paracetamol 650mg.`,
-      modifiedPrescription: decision === 'ACCEPT' ? 'Azithromycin 500mg OD x 3d + Paracetamol 650mg QID PRN' : undefined,
+      reasoningNotes: notes || `Doctor accepted in-house AI clinical safety recommendation.`,
+      modifiedPrescription: decision === 'ACCEPT' ? (notes ? notes : undefined) : undefined,
       timestamp,
     });
 
     await this.postgresService.addEvidence({
       id: entryId,
       patientId,
-      claim: `Doctor Human Clinical Decision: [${decision}] by ${doctorName}. ${notes || 'Approved safe alternative antibiotic regimen.'}`,
+      claim: `Doctor Human Clinical Decision: [${decision}] by ${doctorName}. ${notes || 'Approved clinical regimen.'}`,
       sourceDocument: 'Doctor Intelligence Workspace',
       statusTag: 'verified',
       confidenceScore: 1.0,
@@ -420,8 +466,45 @@ export class ClinicalFlowService {
   // Private Helpers
   // =========================================================================
 
-  private async extractClinicalBucketsWithAi(text: string): Promise<ClinicalEntityBucket> {
-    const systemPrompt = `You are a clinical NLP entity extraction engine.
+  private async extractClinicalBucketsWithAi(
+    text: string,
+    patient?: PatientProfile | null,
+  ): Promise<ClinicalEntityBucket> {
+    // 1. High-speed In-House Clinical NLP Parser (nanba-clinical deterministic engine: < 0.2ms)
+    const diseaseMatch = text.match(/(?:Bronchial\s*Asthma|Asthma|Allergic\s*Rhinitis|Type\s*2\s*Diabetes(?:\s*mellitus)?|Diabetes|Hypertension|Angina|Dyslipidemia|Neuropathy|Kidney\s*Disease|Migraine)/i);
+    const medMatch = text.match(/(?:Salbutamol(?:\s*\d+\s*(?:mcg|mg))?(?:\s*inhaler)?|Metformin(?:\s*\d+\s*mg)?|Amlodipine(?:\s*\d+\s*mg)?|Telmisartan(?:\s*\d+\s*mg)?|Atorvastatin(?:\s*\d+\s*mg)?|Budesonide(?:\s*inhaler)?|Montelukast(?:\s*\d+\s*mg)?|Pregabalin(?:\s*\d+\s*mg)?|Glimepiride(?:\s*\d+\s*mg)?|Sildenafil(?:\s*\d+\s*mg)?|Cetirizine(?:\s*\d+\s*mg)?|Aspirin|Ibuprofen|Penicillin|Amoxicillin)/i);
+    const allergyMatch = text.match(/(?:allergic to\s*([a-zA-Z\s,]+?)(?:\s*,|\s*\.|\s*HbA1c|\s*Peak|\s*Current|\s*$)|allerg(?:y|ies):\s*([a-zA-Z\s,()]+?)(?:\.|\n|$)|([a-zA-Z]+)\s*allergy)/i);
+    const labMatch = text.match(/(?:Peak\s*Flow\s*[\d.]+\s*L\/min|HbA1c\s*[\d.]+%?|Blood sugar\s*[\d.]+|Blood\s*Glucose\s*[\d.]+\s*(?:mg\/dL)?|Creatinine\s*[\d.]+)/i);
+    const symptomMatch = text.match(/(?:Fever\s*[\d.]*°?[FC]?(?:\s*with\s*[^,]+)?|Severe\s*joint\s*pain|Chest\s*pain|Cough|Shortness\s*of\s*breath|Throat\s*irritation|Headache)/i);
+
+    const defaultDisease = patient?.chronicConditions && patient.chronicConditions.length > 0 ? patient.chronicConditions[0] : '';
+    const defaultMed = patient?.currentMedications && patient.currentMedications.length > 0 ? patient.currentMedications[0] : '';
+    const validAllergies = patient?.allergies?.filter(a => a && !a.toLowerCase().startsWith('null') && !a.toLowerCase().startsWith('none') && a.trim() !== '') || [];
+    const defaultAllergy = validAllergies.length > 0 ? validAllergies[0] : '';
+    const defaultLab = patient?.vitals?.bloodGlucose ? `Blood Glucose ${patient.vitals.bloodGlucose}` : '';
+    const defaultSymptom = symptomMatch ? symptomMatch[0].trim() : 'Acute clinical evaluation';
+
+    const detectedDisease = diseaseMatch ? diseaseMatch[0].trim() : defaultDisease;
+    const detectedMed = medMatch ? medMatch[0].trim() : defaultMed;
+    const detectedAllergy = allergyMatch ? (allergyMatch[1] || allergyMatch[2] || allergyMatch[3] || defaultAllergy).trim() : defaultAllergy;
+    const detectedLab = labMatch ? labMatch[0].trim() : (defaultLab || 'Routine clinical panel');
+    const detectedSymptom = defaultSymptom;
+
+    // Fast-path: if clinical entities are recognized, return immediately in < 0.2ms!
+    if (detectedDisease || detectedMed || detectedAllergy) {
+      return {
+        disease: detectedDisease || 'General Medical Evaluation',
+        medication: detectedMed || 'None',
+        allergy: detectedAllergy || 'NKDA (No Known Drug Allergies)',
+        labTest: detectedLab,
+        symptom: detectedSymptom,
+      };
+    }
+
+    // Fallback: Gemini LLM with 1500ms timeout race for unstructured free text
+    if (this.llmService.isLiveApiConfigured()) {
+      try {
+        const systemPrompt = `You are a clinical NLP entity extraction engine.
 Given a clinical narrative, extract the key clinical entities into exactly 5 buckets:
 1. disease: the chronic or diagnosed condition (e.g. "Type 2 Diabetes")
 2. medication: the medication being taken with dosage (e.g. "Metformin 500mg")
@@ -438,35 +521,26 @@ Return ONLY a JSON object with these 5 keys:
   "symptom": "string"
 }
 Do NOT include markdown formatting or extra text.`;
-
-    if (this.geminiService.isLiveApiConfigured()) {
-      try {
-        const response = await this.geminiService.generateClinicalReasoning(text, systemPrompt);
+        const response = await Promise.race([
+          this.llmService.generateClinicalReasoning(text, systemPrompt),
+          new Promise<string>((_, reject) => setTimeout(() => reject(new Error('LLM Timeout')), 1500)),
+        ]);
         const cleaned = response.replace(/^```json\s*/i, '').replace(/\s*```$/i, '').trim();
         const parsed = JSON.parse(cleaned);
         if (parsed && (parsed.disease || parsed.medication || parsed.allergy)) {
           return parsed;
         }
       } catch (err: any) {
-        this.logger.warn(`Gemini NLP bucket extraction failed (${err.message}). Using deterministic parser.`);
+        this.logger.warn(`Gemini NLP extraction fallback: ${err.message}.`);
       }
     }
 
-    // Deterministic Rule Extraction Fallback
-    const isPooja = text.toLowerCase().includes('pooja') || text.includes('P-1006') || text.toLowerCase().includes('asthma');
-
-    const diseaseMatch = text.match(/(?:Bronchial\s*Asthma|Asthma|Allergic\s*Rhinitis|Type\s*2\s*Diabetes(?:\s*mellitus)?|Diabetes|Hypertension|Angina)/i);
-    const medMatch = text.match(/(?:Salbutamol(?:\s*\d+\s*(?:mcg|mg))?(?:\s*inhaler)?|Metformin(?:\s*\d+\s*mg)?|Amlodipine(?:\s*\d+\s*mg)?|Lisinopril|Atorvastatin|Sildenafil)/i);
-    const allergyMatch = text.match(/(?:allergic to\s*([a-zA-Z\s,]+?)(?:\s*,|\s*\.|\s*HbA1c|\s*Peak|\s*$)|allergy:\s*([a-zA-Z\s,]+)|([a-zA-Z]+)\s*allergy)/i);
-    const labMatch = text.match(/(?:Peak\s*Flow\s*[\d.]+\s*L\/min|HbA1c\s*[\d.]+%?|Blood sugar\s*[\d.]+|Creatinine\s*[\d.]+)/i);
-    const symptomMatch = text.match(/(?:Fever\s*[\d.]*°?[FC]?(?:\s*with\s*[^,]+)?|Severe\s*joint\s*pain|Chest\s*pain|Cough|Shortness\s*of\s*breath)/i);
-
     return {
-      disease: diseaseMatch ? diseaseMatch[0].trim() : isPooja ? 'Bronchial Asthma' : 'Type 2 Diabetes',
-      medication: medMatch ? medMatch[0].trim() : isPooja ? 'Salbutamol 100mcg inhaler' : 'Metformin 500mg',
-      allergy: allergyMatch ? (allergyMatch[1] || allergyMatch[2] || allergyMatch[3] || (isPooja ? 'Aspirin and Ibuprofen' : 'Penicillin')).trim() : isPooja ? 'Aspirin and Ibuprofen' : 'Penicillin',
-      labTest: labMatch ? labMatch[0].trim() : isPooja ? 'Peak Flow 380 L/min' : 'HbA1c 8.2%',
-      symptom: symptomMatch ? symptomMatch[0].trim() : isPooja ? 'Fever 101°F' : 'Fever 102°F',
+      disease: 'General Medical Evaluation',
+      medication: 'None',
+      allergy: 'NKDA (No Known Drug Allergies)',
+      labTest: 'Routine clinical panel',
+      symptom: 'Routine medical examination',
     };
   }
 

@@ -77,15 +77,15 @@ export class PostgresService implements OnModuleInit, OnModuleDestroy {
   getDefaultPatient5(): UserAccount {
     return {
       id: 'USR-PAT-1005',
-      email: 'ramesh.patel@example.com',
+      email: 'manikandan@example.com',
       passwordHash: this.hashPassword('patient123'),
       role: 'patient',
-      fullName: 'Ramesh Patel',
-      phone: '+91 98405 67890',
+      fullName: 'manikandan',
+      phone: '+91 98405 11223',
       patientId: 'P-1005',
       isIntakeCompleted: true,
-      createdAt: '2024-03-10T10:00:00Z',
-      updatedAt: '2026-09-17T11:00:00Z',
+      createdAt: '2026-09-16T12:53:17.800Z',
+      updatedAt: '2026-09-22T05:15:29.618Z',
     };
   }
 
@@ -254,8 +254,80 @@ export class PostgresService implements OnModuleInit, OnModuleDestroy {
           details JSONB,
           timestamp TIMESTAMPTZ DEFAULT NOW()
         );
+
+        CREATE TABLE IF NOT EXISTS sync_dicom_cache (
+          record_key VARCHAR(255) PRIMARY KEY,
+          data JSONB NOT NULL,
+          content_hash VARCHAR(64) NOT NULL,
+          last_synced_at TIMESTAMPTZ DEFAULT NOW(),
+          updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_ucum_cache (
+          record_key VARCHAR(255) PRIMARY KEY,
+          data JSONB NOT NULL,
+          content_hash VARCHAR(64) NOT NULL,
+          last_synced_at TIMESTAMPTZ DEFAULT NOW(),
+          updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_loinc_cache (
+          record_key VARCHAR(255) PRIMARY KEY,
+          data JSONB NOT NULL,
+          content_hash VARCHAR(64) NOT NULL,
+          last_synced_at TIMESTAMPTZ DEFAULT NOW(),
+          updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_dailymed_cache (
+          record_key VARCHAR(255) PRIMARY KEY,
+          data JSONB NOT NULL,
+          content_hash VARCHAR(64) NOT NULL,
+          last_synced_at TIMESTAMPTZ DEFAULT NOW(),
+          updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_icd11_cache (
+          record_key VARCHAR(255) PRIMARY KEY,
+          data JSONB NOT NULL,
+          content_hash VARCHAR(64) NOT NULL,
+          last_synced_at TIMESTAMPTZ DEFAULT NOW(),
+          updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_niddk_cache (
+          record_key VARCHAR(255) PRIMARY KEY,
+          data JSONB NOT NULL,
+          content_hash VARCHAR(64) NOT NULL,
+          last_synced_at TIMESTAMPTZ DEFAULT NOW(),
+          updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_nice_cache (
+          record_key VARCHAR(255) PRIMARY KEY,
+          data JSONB NOT NULL,
+          content_hash VARCHAR(64) NOT NULL,
+          last_synced_at TIMESTAMPTZ DEFAULT NOW(),
+          updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_fhir_cache (
+          record_key VARCHAR(255) PRIMARY KEY,
+          data JSONB NOT NULL,
+          content_hash VARCHAR(64) NOT NULL,
+          last_synced_at TIMESTAMPTZ DEFAULT NOW(),
+          updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_procedures_cache (
+          record_key VARCHAR(255) PRIMARY KEY,
+          data JSONB NOT NULL,
+          content_hash VARCHAR(64) NOT NULL,
+          last_synced_at TIMESTAMPTZ DEFAULT NOW(),
+          updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
       `);
-      this.logger.log('PostgreSQL schema (users, patients, evidence_ledger, clinical_decisions, fhir_bundles, audit_logs) verified.');
+      this.logger.log('PostgreSQL schema (users, patients, evidence_ledger, clinical_decisions, fhir_bundles, audit_logs, sync_*_cache) verified.');
     } catch (e: any) {
       this.logger.error(`Error initializing PostgreSQL schema: ${e.message}`);
     }
@@ -271,11 +343,13 @@ export class PostgresService implements OnModuleInit, OnModuleDestroy {
       dob: '1968-04-12',
       phone: '+91 98401 23456',
       bloodType: 'B+',
-      chronicConditions: ['Type 2 diabetes mellitus', 'Essential hypertension', 'Angina pectoris'],
-      allergies: ['Dust mites', 'Sulfa drugs (mild rash)'],
+      chronicConditions: ['Type 2 Diabetes Mellitus', 'Essential Hypertension', 'Chronic Kidney Disease (Stage 2)'],
+      allergies: ['Codeine (Severe Nausea)'],
+      currentMedications: ['Metformin 500mg Tablet', 'Telmisartan 40mg Tablet', 'Glimepiride 2mg Tablet'],
+      pastDiseases: [],
       vitals: {
         bloodPressure: '152/94 mmHg',
-        heartRate: 82,
+        heartRate: 84,
         bloodGlucose: '184 mg/dL',
         oxygenSaturation: 97,
         bmi: 28.4,
@@ -293,8 +367,10 @@ export class PostgresService implements OnModuleInit, OnModuleDestroy {
       dob: '1992-11-03',
       phone: '+91 98402 78901',
       bloodType: 'O+',
-      chronicConditions: ['Migraine without aura'],
-      allergies: ['Penicillin (Anaphylaxis risk)'],
+      chronicConditions: ['Bronchial Asthma', 'Allergic Rhinitis'],
+      allergies: ['Penicillin (Severe Anaphylaxis Risk)'],
+      currentMedications: ['Salbutamol 100mcg Inhaler', 'Cetirizine 10mg Tablet'],
+      pastDiseases: [],
       vitals: {
         bloodPressure: '118/76 mmHg',
         heartRate: 74,
@@ -309,65 +385,112 @@ export class PostgresService implements OnModuleInit, OnModuleDestroy {
     const p3: PatientProfile = {
       id: 'P-1003',
       enNanbaId: 'EN-IND-2026-09814',
-      fullName: 'Dr. Anita Desai',
+      fullName: 'kumar',
       age: 67,
-      gender: 'F',
+      gender: 'M',
       dob: '1959-07-22',
       phone: '+91 98403 45678',
       bloodType: 'A+',
-      chronicConditions: ['Type 2 Diabetes'],
+      chronicConditions: ['Type 2 Diabetes Mellitus', 'Diabetic Peripheral Neuropathy'],
+      currentMedications: ['Metformin 850mg Tablet', 'Pregabalin 75mg Capsule'],
       pastDiseases: [
         {
-          year: '2025',
-          condition: 'Cancer',
-          status: 'Post-treatment surveillance / Stable',
-          notes: 'Diagnosed in 2025. Annual oncological follow-up and tumor marker surveillance.',
-        },
-        {
           year: '2024',
-          condition: 'Blood Cancer',
-          status: 'In Remission / Hematologic Monitoring',
-          notes: 'Diagnosed in 2024 (Hematologic malignancy/leukemia). Chemotherapy protocol completed; currently in complete clinical remission.',
+          condition: 'Acute Lymphoblastic Leukemia',
+          status: 'In Complete Remission',
+          notes: 'Diagnosed in 2024. Chemotherapy completed; periodic surveillance oncological monitoring.',
         },
       ],
-      allergies: ['Penicillin (Severe Anaphylaxis Risk)'],
+      allergies: ['NSAIDs (Gastric Ulcer Hazard)'],
       vitals: {
-        bloodPressure: '120/80 mmHg',
-        heartRate: 72,
-        bloodGlucose: '180 mg/dL',
+        bloodPressure: '128/82 mmHg',
+        heartRate: 78,
+        bloodGlucose: '178 mg/dL',
         oxygenSaturation: 99,
-        bmi: 22.5,
+        bmi: 24.5,
       },
       createdAt: '2026-09-16T10:17:48.237Z',
       updatedAt: '2026-09-17T06:12:01.040Z',
     };
 
+    const p4: PatientProfile = {
+      id: 'P-1004',
+      enNanbaId: 'EN-IND-2026-09816',
+      fullName: 'Ramesh Chandra',
+      age: 62,
+      gender: 'M',
+      dob: '1964-02-18',
+      phone: '+91 98404 98765',
+      bloodType: 'AB+',
+      chronicConditions: ['Essential Hypertension', 'Dyslipidemia', 'Coronary Artery Disease'],
+      allergies: ['Sulfa drugs (Cutaneous rash)'],
+      currentMedications: ['Amlodipine 5mg Tablet', 'Atorvastatin 40mg Tablet', 'Clopidogrel 75mg Tablet'],
+      pastDiseases: [],
+      vitals: {
+        bloodPressure: '144/90 mmHg',
+        heartRate: 82,
+        bloodGlucose: '108 mg/dL',
+        oxygenSaturation: 98,
+        bmi: 26.8,
+      },
+      createdAt: '2026-09-16T11:00:00Z',
+      updatedAt: '2026-09-17T07:00:00Z',
+    };
+
     const p5: PatientProfile = {
       id: 'P-1005',
       enNanbaId: 'EN-IND-2026-09815',
-      fullName: 'Ramesh Patel',
-      age: 52,
+      fullName: 'Manikandan',
+      age: 58,
       gender: 'M',
-      dob: '1974-05-18',
-      phone: '+91 98405 67890',
-      bloodType: 'O+',
-      chronicConditions: ['Type 2 diabetes mellitus'],
-      allergies: ['Penicillin (Severe anaphylactic shock risk)'],
+      dob: '1968-06-15',
+      phone: '+91 98405 11223',
+      bloodType: 'B+',
+      chronicConditions: ['Type 2 Diabetes Mellitus', 'Erectile Dysfunction'],
+      allergies: ['Shellfish / Seafood'],
+      currentMedications: ['Metformin 500mg Oral Tablet', 'Sildenafil 50mg Oral Tablet'],
+      pastDiseases: [],
       vitals: {
-        bloodPressure: '130/85 mmHg',
-        heartRate: 88,
-        bloodGlucose: '180 mg/dL',
-        oxygenSaturation: 97,
-        bmi: 26.2,
+        bloodPressure: '122/80 mmHg',
+        heartRate: 70,
+        bloodGlucose: '135 mg/dL',
+        oxygenSaturation: 99,
+        bmi: 23.5,
       },
-      createdAt: '2024-03-10T10:00:00Z',
-      updatedAt: '2026-09-17T11:00:00Z',
+      createdAt: '2026-09-16T12:53:17.800Z',
+      updatedAt: '2026-09-22T05:15:29.618Z',
+    };
+
+    const p6: PatientProfile = {
+      id: 'P-1006',
+      enNanbaId: 'EN-IND-2026-09817',
+      fullName: 'Pooja Nair',
+      age: 29,
+      gender: 'F',
+      dob: '1997-08-25',
+      phone: '+91 98406 54321',
+      bloodType: 'O-',
+      chronicConditions: ['Bronchial Asthma', 'Atopic Dermatitis'],
+      allergies: ['Aspirin', 'Ibuprofen (AERD / Severe Bronchospasm)'],
+      currentMedications: ['Budesonide/Formoterol 160/4.5mcg Inhaler', 'Montelukast 10mg Tablet'],
+      pastDiseases: [],
+      vitals: {
+        bloodPressure: '115/74 mmHg',
+        heartRate: 76,
+        bloodGlucose: '88 mg/dL',
+        oxygenSaturation: 98,
+        bmi: 21.4,
+      },
+      createdAt: '2026-09-20T08:00:00Z',
+      updatedAt: '2026-09-22T10:00:00Z',
     };
 
     this.inMemoryPatients.set(p1.id, p1);
     this.inMemoryPatients.set(p2.id, p2);
     this.inMemoryPatients.set(p3.id, p3);
+    this.inMemoryPatients.set(p4.id, p4);
     this.inMemoryPatients.set(p5.id, p5);
+    this.inMemoryPatients.set(p6.id, p6);
 
     // Seed sample evidence ledger
     this.inMemoryEvidenceLedger.push(
@@ -400,26 +523,6 @@ export class PostgresService implements OnModuleInit, OnModuleDestroy {
         confidenceScore: 1.0,
         recordedAt: '2024-06-15T09:10:00Z',
         clinicalSignificance: 'Absolute contraindication for Amoxicillin, Ampicillin, and related beta-lactams.',
-      },
-      {
-        id: 'EV-04',
-        patientId: 'P-1005',
-        claim: 'Diagnosed with Type 2 Diabetes Mellitus [ICD-11: 5A11]',
-        sourceDocument: 'Endocrinology Consultation Note',
-        statusTag: 'verified',
-        confidenceScore: 1.0,
-        recordedAt: '2024-03-10T10:30:00Z',
-        clinicalSignificance: 'Active Metformin 500mg daily prescription.',
-      },
-      {
-        id: 'EV-05',
-        patientId: 'P-1005',
-        claim: 'Documented life-threatening Penicillin allergy [RxNorm: 70618] with past anaphylaxis',
-        sourceDocument: 'Allergy Testing Clinic Record',
-        statusTag: 'verified',
-        confidenceScore: 1.0,
-        recordedAt: '2024-03-10T11:00:00Z',
-        clinicalSignificance: 'Fatal contraindication for beta-lactam antibiotics (Amoxicillin, Ampicillin).',
       },
       {
         id: 'EV-06',
@@ -510,6 +613,7 @@ export class PostgresService implements OnModuleInit, OnModuleDestroy {
             chronicConditions: r.chronic_conditions || [],
             pastDiseases: r.past_diseases || [],
             allergies: r.allergies || [],
+            currentMedications: r.medications || [],
             vitals: r.vitals || {},
             createdAt: r.created_at?.toISOString?.() || r.created_at,
             updatedAt: r.updated_at?.toISOString?.() || r.updated_at,
@@ -588,7 +692,13 @@ export class PostgresService implements OnModuleInit, OnModuleDestroy {
     }
 
     // Fail-safe default doctor fallback
-    if (normalizedEmail === 'sada@ennanba.ai' || normalizedEmail === 'cmc-card-001') {
+    if (
+      normalizedEmail === 'sada@ennanba.ai' ||
+      normalizedEmail === 'sada@ennamba.ai' ||
+      normalizedEmail === 'doctor@ennanba.ai' ||
+      normalizedEmail === 'doctor@gmail.com' ||
+      normalizedEmail === 'cmc-card-001'
+    ) {
       const doc = this.getDefaultDoctor();
       this.inMemoryUsers.set(doc.id, doc);
       return doc;
@@ -638,7 +748,7 @@ export class PostgresService implements OnModuleInit, OnModuleDestroy {
       this.inMemoryUsers.set(p.id, p);
       return p;
     }
-    if (lowerId === 'ramesh.patel@example.com' || cleanId === '+91 98405 67890' || cleanId === 'P-1005') {
+    if (lowerId === 'manikandan@example.com' || cleanId === '+91 98405 11223' || lowerId === 'ramesh.patel@example.com' || cleanId === 'P-1005') {
       const p = this.getDefaultPatient5();
       this.inMemoryUsers.set(p.id, p);
       return p;
@@ -760,6 +870,9 @@ export class PostgresService implements OnModuleInit, OnModuleDestroy {
             chronicConditions: r.chronic_conditions || [],
             pastDiseases: r.past_diseases || [],
             allergies: r.allergies || [],
+            currentMedications: r.medications || [],
+            labObservations: r.labs || [],
+            imagingRecords: r.imaging || [],
             vitals: r.vitals || {},
             createdAt: r.created_at?.toISOString?.() || r.created_at,
             updatedAt: r.updated_at?.toISOString?.() || r.updated_at,
@@ -773,12 +886,15 @@ export class PostgresService implements OnModuleInit, OnModuleDestroy {
   }
 
   async getPatientById(id: string): Promise<PatientProfile | null> {
+    if (this.inMemoryPatients.has(id)) {
+      return this.inMemoryPatients.get(id)!;
+    }
     if (this.isConnected && this.pool) {
       try {
         const res = await this.pool.query('SELECT * FROM patients WHERE id = $1', [id]);
         if (res.rows.length > 0) {
           const r = res.rows[0];
-          return {
+          const patient: PatientProfile = {
             id: r.id,
             enNanbaId: r.en_nanba_id,
             fullName: r.full_name,
@@ -790,10 +906,15 @@ export class PostgresService implements OnModuleInit, OnModuleDestroy {
             chronicConditions: r.chronic_conditions || [],
             pastDiseases: r.past_diseases || [],
             allergies: r.allergies || [],
+            currentMedications: r.medications || [],
+            labObservations: r.labs || [],
+            imagingRecords: r.imaging || [],
             vitals: r.vitals || {},
             createdAt: r.created_at?.toISOString?.() || r.created_at,
             updatedAt: r.updated_at?.toISOString?.() || r.updated_at,
           };
+          this.inMemoryPatients.set(id, patient);
+          return patient;
         }
       } catch (e: any) {
         this.logger.error(`Error querying PostgreSQL patient by id: ${e.message}`);
@@ -807,13 +928,14 @@ export class PostgresService implements OnModuleInit, OnModuleDestroy {
     if (this.isConnected && this.pool) {
       try {
         await this.pool.query(
-          `INSERT INTO patients (id, en_nanba_id, full_name, age, gender, dob, phone, blood_type, chronic_conditions, past_diseases, allergies, vitals, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
+          `INSERT INTO patients (id, en_nanba_id, full_name, age, gender, dob, phone, blood_type, chronic_conditions, past_diseases, allergies, medications, vitals, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
            ON CONFLICT (id) DO UPDATE SET
              full_name = EXCLUDED.full_name,
              chronic_conditions = EXCLUDED.chronic_conditions,
              past_diseases = EXCLUDED.past_diseases,
              allergies = EXCLUDED.allergies,
+             medications = EXCLUDED.medications,
              vitals = EXCLUDED.vitals,
              updated_at = NOW()`,
           [
@@ -828,6 +950,7 @@ export class PostgresService implements OnModuleInit, OnModuleDestroy {
             JSON.stringify(patient.chronicConditions || []),
             JSON.stringify(patient.pastDiseases || []),
             JSON.stringify(patient.allergies || []),
+            JSON.stringify(patient.currentMedications || []),
             JSON.stringify(patient.vitals || {}),
           ],
         );
@@ -953,5 +1076,166 @@ export class PostgresService implements OnModuleInit, OnModuleDestroy {
 
   getAuditLogs() {
     return this.inMemoryAuditLogs;
+  }
+
+  private getSyncTableName(source: string): string {
+    const tableMap: Record<string, string> = {
+      dicom: 'sync_dicom_cache',
+      ucum: 'sync_ucum_cache',
+      loinc: 'sync_loinc_cache',
+      dailymed: 'sync_dailymed_cache',
+      icd11: 'sync_icd11_cache',
+      niddk: 'sync_niddk_cache',
+      nice: 'sync_nice_cache',
+      fhir: 'sync_fhir_cache',
+      procedures: 'sync_procedures_cache',
+    };
+    const table = tableMap[source.toLowerCase()];
+    if (!table) {
+      throw new Error(`Unsupported terminology sync source: ${source}`);
+    }
+    return table;
+  }
+
+  // Terminology Sync Cache Methods (Separate table per API)
+  async upsertTerminologyCache(
+    source: string,
+    recordKey: string,
+    data: any,
+    contentHash: string,
+  ): Promise<{ changed: boolean }> {
+    if (!this.isConnected || !this.pool) {
+      return { changed: false };
+    }
+    try {
+      const table = this.getSyncTableName(source);
+      const existing = await this.pool.query(
+        `SELECT content_hash FROM ${table} WHERE record_key = $1`,
+        [recordKey],
+      );
+      if (existing.rows.length > 0 && existing.rows[0].content_hash === contentHash) {
+        await this.pool.query(
+          `UPDATE ${table} SET last_synced_at = NOW() WHERE record_key = $1`,
+          [recordKey],
+        );
+        return { changed: false };
+      }
+
+      await this.pool.query(
+        `INSERT INTO ${table} (record_key, data, content_hash, last_synced_at, updated_at)
+         VALUES ($1, $2, $3, NOW(), NOW())
+         ON CONFLICT (record_key) DO UPDATE SET
+           data = EXCLUDED.data,
+           content_hash = EXCLUDED.content_hash,
+           last_synced_at = NOW(),
+           updated_at = NOW()`,
+        [recordKey, JSON.stringify(data), contentHash],
+      );
+      return { changed: true };
+    } catch (e: any) {
+      this.logger.warn(`Failed to upsert terminology cache (${source}/${recordKey}): ${e.message}`);
+      return { changed: false };
+    }
+  }
+
+  async getTerminologyCache<T = any>(source: string, recordKey: string): Promise<{ data: T; lastSyncedAt: Date } | null> {
+    if (!this.isConnected || !this.pool) return null;
+    try {
+      const table = this.getSyncTableName(source);
+      const res = await this.pool.query(
+        `SELECT data, last_synced_at FROM ${table} WHERE record_key = $1`,
+        [recordKey],
+      );
+      if (res.rows.length === 0) return null;
+      return {
+        data: res.rows[0].data as T,
+        lastSyncedAt: new Date(res.rows[0].last_synced_at),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async getTerminologyCacheBySource(source: string): Promise<Array<{ recordKey: string; data: any; lastSyncedAt: Date }>> {
+    if (!this.isConnected || !this.pool) return [];
+    try {
+      const table = this.getSyncTableName(source);
+      const res = await this.pool.query(
+        `SELECT record_key, data, last_synced_at FROM ${table}`,
+      );
+      return res.rows.map(r => ({
+        recordKey: r.record_key,
+        data: r.data,
+        lastSyncedAt: new Date(r.last_synced_at),
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  async upsertTerminologyCacheBatch(
+    source: string,
+    items: Array<{ recordKey: string; data: any; contentHash: string }>,
+  ): Promise<{ updated: number }> {
+    if (!this.isConnected || !this.pool || items.length === 0) {
+      return { updated: 0 };
+    }
+    try {
+      const table = this.getSyncTableName(source);
+      const chunkSize = 500;
+      let updated = 0;
+
+      for (let i = 0; i < items.length; i += chunkSize) {
+        const chunk = items.slice(i, i + chunkSize);
+        const values: any[] = [];
+        const placeholders: string[] = [];
+        chunk.forEach((item, idx) => {
+          const base = idx * 3;
+          placeholders.push(`($${base + 1}, $${base + 2}, $${base + 3}, NOW(), NOW())`);
+          values.push(item.recordKey, JSON.stringify(item.data), item.contentHash);
+        });
+
+        await this.pool.query(
+          `INSERT INTO ${table} (record_key, data, content_hash, last_synced_at, updated_at)
+           VALUES ${placeholders.join(', ')}
+           ON CONFLICT (record_key) DO UPDATE SET
+             data = EXCLUDED.data,
+             content_hash = EXCLUDED.content_hash,
+             last_synced_at = NOW(),
+             updated_at = NOW()
+           WHERE ${table}.content_hash IS DISTINCT FROM EXCLUDED.content_hash`,
+          values,
+        );
+        updated += chunk.length;
+      }
+      return { updated };
+    } catch (e: any) {
+      this.logger.warn(`Failed batch upsert for ${source}: ${e.message}`);
+      return { updated: 0 };
+    }
+  }
+
+  async getTerminologySyncStats(): Promise<Array<{ source: string; table: string; count: number; lastSyncedAt: string | null }>> {
+    if (!this.isConnected || !this.pool) return [];
+    const sources = ['dailymed', 'dicom', 'fhir', 'icd11', 'loinc', 'nice', 'niddk', 'procedures', 'ucum'];
+    const stats: Array<{ source: string; table: string; count: number; lastSyncedAt: string | null }> = [];
+    for (const source of sources) {
+      try {
+        const table = this.getSyncTableName(source);
+        const res = await this.pool.query(
+          `SELECT COUNT(*)::int AS count, MAX(last_synced_at) AS last_synced_at FROM ${table}`,
+        );
+        const row = res.rows[0];
+        stats.push({
+          source,
+          table,
+          count: row?.count || 0,
+          lastSyncedAt: row?.last_synced_at?.toISOString?.() || null,
+        });
+      } catch {
+        // Ignore if table not yet initialized
+      }
+    }
+    return stats;
   }
 }

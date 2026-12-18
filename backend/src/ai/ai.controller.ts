@@ -1,8 +1,10 @@
 import { Controller, Post, Body } from '@nestjs/common';
+import { ApiBody, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { LangChainOrchestratorService } from './langchain-orchestrator.service';
 import { PhiMaskerService } from './phi-masker.service';
-import { RunReasoningDto } from '../common/dto/clinical.dto';
+import { MaskPhiDto, RunReasoningDto } from '../common/dto/clinical.dto';
 
+@ApiTags('AI Orchestration & Reasoning (Gemini + LangChain)')
 @Controller(['api/ai', 'ai'])
 export class AiController {
   constructor(
@@ -11,12 +13,15 @@ export class AiController {
   ) {}
 
   @Post('reasoning')
+  @ApiOperation({ summary: 'Run de-identified clinical reasoning via nanba-clinical LLM' })
   async runReasoning(@Body() dto: RunReasoningDto) {
     return this.orchestrator.executeClinicalReasoning(dto.patientId, dto.clinicalNote);
   }
 
   @Post('mask-phi')
-  async maskPhi(@Body() body: { text: string }) {
-    return this.phiMasker.maskPatientData(body.text);
+  @ApiOperation({ summary: 'Mask PHI/PII tokens in clinical text prior to LLM processing' })
+  @ApiBody({ type: MaskPhiDto })
+  async maskPhi(@Body() dto: MaskPhiDto) {
+    return this.phiMasker.maskPatientData(dto.text);
   }
 }

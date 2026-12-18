@@ -1,6 +1,7 @@
 import { Controller, Post, Get, Body, Query, Param } from '@nestjs/common';
 import { NormalizationService } from './normalization.service';
 import { ExternalTerminologiesService } from './external-terminologies.service';
+import { TerminologySyncService } from './terminology-sync.service';
 import { IngestTextDto, IngestFhirDto, NormalizeQueryDto } from '../common/dto/clinical.dto';
 
 @Controller(['api', ''])
@@ -8,6 +9,7 @@ export class NormalizationController {
   constructor(
     private readonly normalizationService: NormalizationService,
     private readonly externalTerminologies: ExternalTerminologiesService,
+    private readonly terminologySync: TerminologySyncService,
   ) {}
 
   @Post('ingest/text')
@@ -190,7 +192,23 @@ export class NormalizationController {
     @Query('query') query?: string,
     @Query('system') system?: string,
   ) {
-    return this.externalTerminologies.getOpenStaxAnatomyReferences({
+    return await this.externalTerminologies.getOpenStaxAnatomyReferences({
+      page: page ? parseInt(page, 10) : 1,
+      limit: limit ? parseInt(limit, 10) : 50,
+      query: q || query,
+      system,
+    });
+  }
+
+  @Get('anatomy/catalog')
+  async getAnatomyCatalog(
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+    @Query('q') q?: string,
+    @Query('query') query?: string,
+    @Query('system') system?: string,
+  ) {
+    return await this.externalTerminologies.getOpenStaxAnatomyReferences({
       page: page ? parseInt(page, 10) : 1,
       limit: limit ? parseInt(limit, 10) : 50,
       query: q || query,
@@ -200,7 +218,16 @@ export class NormalizationController {
 
   @Get('normalize/openstax/reference-details')
   async getOpenStaxAnatomyDetails(@Query('code') code: string, @Query('id') id?: string) {
-    const details = this.externalTerminologies.getOpenStaxAnatomyDetails(code || id || '');
+    const details = await this.externalTerminologies.getOpenStaxAnatomyDetails(code || id || '');
+    return {
+      success: !!details,
+      data: details,
+    };
+  }
+
+  @Get('anatomy/details')
+  async getAnatomyDetails(@Query('code') code: string, @Query('id') id?: string) {
+    const details = await this.externalTerminologies.getOpenStaxAnatomyDetails(code || id || '');
     return {
       success: !!details,
       data: details,
@@ -220,6 +247,32 @@ export class NormalizationController {
       limit: limit ? parseInt(limit, 10) : 50,
       query: q || query,
     });
+  }
+
+  @Get('normalize/medicine-details')
+  async getMedicineDetails(
+    @Query('rxcui') rxcui?: string,
+    @Query('name') name?: string,
+    @Query('setId') setId?: string,
+  ) {
+    const details = await this.externalTerminologies.getMedicineDetails(rxcui || '', name, setId);
+    return {
+      success: !!details,
+      data: details,
+    };
+  }
+
+  @Get('normalize/medicine-spls')
+  async getMedicineSpls(
+    @Query('rxcui') rxcui?: string,
+    @Query('name') name?: string,
+  ) {
+    const spls = await this.externalTerminologies.getMedicineSpls(rxcui || '', name);
+    return {
+      success: true,
+      count: spls.length,
+      data: spls,
+    };
   }
 
   @Get('normalize/disease-clinical-profile')
@@ -255,5 +308,15 @@ export class NormalizationController {
   @Post('normalize/validate-fhir')
   async validateFhir(@Body('fhirBundle') fhirBundle: any) {
     return this.externalTerminologies.validateFhirBundle(fhirBundle);
+  }
+
+  @Get('normalize/sync/status')
+  async getSyncStatus() {
+    return this.terminologySync.getSyncStatus();
+  }
+
+  @Post('normalize/sync/run')
+  async runManualSync() {
+    return this.terminologySync.runDailySync();
   }
 }
