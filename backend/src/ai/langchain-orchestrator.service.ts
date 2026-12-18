@@ -181,8 +181,18 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
    */
   private normalizeAiReasoningPayload(raw: any): any {
     const obj = raw && typeof raw === 'object' ? raw : {};
-    const toStringArray = (val: any): string[] =>
-      Array.isArray(val) ? val.map(v => String(v ?? '').trim()).filter(Boolean) : [];
+    const formatItem = (v: any): string => {
+      if (v == null) return '';
+      if (typeof v === 'object') {
+        return Object.values(v).map(x => String(x ?? '').trim()).filter(Boolean).join(' - ');
+      }
+      return String(v).trim();
+    };
+    const toStringArray = (val: any): string[] => {
+      if (typeof val === 'string') return val.trim() ? [val.trim()] : [];
+      if (!Array.isArray(val)) return [];
+      return val.map(formatItem).filter(Boolean);
+    };
 
     const normalizeProb = (val: any): 'HIGH' | 'MODERATE' | 'LOW' => {
       const upper = String(val || 'MODERATE').toUpperCase();
