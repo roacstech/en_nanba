@@ -146,6 +146,7 @@ Return a strictly valid JSON object with an "entities" array:
       const response = await this.client.chat.completions.create({
         model: this.modelName,
         temperature: 0.1,
+        max_tokens: 500,
         response_format: { type: 'json_object' },
         messages: [
           { role: 'system', content: systemPrompt },
@@ -189,6 +190,7 @@ Return the top 5 most clinically relevant matches as a JSON object with a "resul
       const response = await this.client.chat.completions.create({
         model: this.modelName,
         temperature: 0.1,
+        max_tokens: 400,
         response_format: { type: 'json_object' },
         messages: [
           { role: 'system', content: 'You are a healthcare terminology search server for ICD-11, RxNorm, LOINC, UCUM, and FHIR.' },
