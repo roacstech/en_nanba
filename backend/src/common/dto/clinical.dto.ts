@@ -1,4 +1,4 @@
-import { IsString, IsNotEmpty, IsOptional, IsEnum, IsArray, IsEmail } from 'class-validator';
+import { IsString, IsNotEmpty, IsOptional, IsEnum, IsArray, IsEmail, IsObject } from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
 
 export class DoctorLoginDto {
@@ -291,4 +291,126 @@ export class PatientIntakeDto {
   @IsString()
   @IsOptional()
   symptomsNotes?: string;
+}
+
+export class VerifyInteractionsDto {
+  @ApiProperty({
+    description: 'List of RxNorm RxCUI identifiers to check for Drug-Drug Interactions',
+    example: ['136443', '7052'],
+    type: [String],
+  })
+  @IsArray()
+  rxcuis: string[];
+}
+
+export class ValidateFhirDto {
+  @ApiProperty({
+    description: 'HL7 FHIR Bundle JSON object to validate',
+    example: { resourceType: 'Bundle', type: 'collection', entry: [] },
+  })
+  @IsNotEmpty()
+  fhirBundle: Record<string, any>;
+}
+
+export class ExecuteClinicalFlowDto {
+  @ApiProperty({ required: false, example: 'P-1005' })
+  @IsString()
+  @IsOptional()
+  patientId?: string;
+
+  @ApiProperty({ required: false, example: 'Manikandan' })
+  @IsString()
+  @IsOptional()
+  patientName?: string;
+
+  @ApiProperty({
+    description: 'Unstructured clinical note for the 7-step flow',
+    example: 'Type 2 Diabetes, Metformin 500mg, HbA1c 8.2%, allergic to Penicillin',
+  })
+  @IsString()
+  @IsOptional()
+  rawText: string;
+
+  @ApiProperty({ required: false, example: 'Amoxicillin 500mg' })
+  @IsString()
+  @IsOptional()
+  proposedMedication?: string;
+
+  @ApiProperty({ required: false, example: 'Dr. Aravind Swamy, MD' })
+  @IsString()
+  @IsOptional()
+  doctorName?: string;
+}
+
+export class ClinicalFlowDecisionDto {
+  @ApiProperty({ example: 'P-1005' })
+  @IsString()
+  @IsNotEmpty()
+  patientId: string;
+
+  @ApiProperty({ enum: ['ACCEPT', 'MODIFY', 'REJECT'], example: 'ACCEPT' })
+  @IsEnum(['ACCEPT', 'MODIFY', 'REJECT'])
+  decision: 'ACCEPT' | 'MODIFY' | 'REJECT';
+
+  @ApiProperty({ example: 'Dr. Aravind Swamy, MD' })
+  @IsString()
+  @IsNotEmpty()
+  doctorName: string;
+
+  @ApiProperty({ required: false, example: 'Reviewed and approved alternative regimen' })
+  @IsString()
+  @IsOptional()
+  notes?: string;
+
+  @ApiProperty({ required: false, example: 'CMC-CARD-001' })
+  @IsString()
+  @IsOptional()
+  signature?: string;
+}
+
+export class CreateGraphNodeDto {
+  @ApiProperty({ example: 'diag-5a11' })
+  @IsString()
+  @IsNotEmpty()
+  id: string;
+
+  @ApiProperty({
+    enum: ['Patient', 'Symptom', 'Diagnosis', 'Medication', 'Investigation', 'Allergy', 'Outcome'],
+    example: 'Diagnosis',
+  })
+  @IsEnum(['Patient', 'Symptom', 'Diagnosis', 'Medication', 'Investigation', 'Allergy', 'Outcome'])
+  label: 'Patient' | 'Symptom' | 'Diagnosis' | 'Medication' | 'Investigation' | 'Allergy' | 'Outcome';
+
+  @ApiProperty({ example: { name: 'Type 2 Diabetes Mellitus', icdCode: '5A11' } })
+  @IsObject()
+  properties: Record<string, any>;
+}
+
+export class CreateGraphRelationshipDto {
+  @ApiProperty({ example: 'rel-P-1005-diag-5a11' })
+  @IsString()
+  @IsNotEmpty()
+  id: string;
+
+  @ApiProperty({ example: 'P-1005' })
+  @IsString()
+  @IsNotEmpty()
+  sourceId: string;
+
+  @ApiProperty({ example: 'diag-5a11' })
+  @IsString()
+  @IsNotEmpty()
+  targetId: string;
+
+  @ApiProperty({
+    enum: ['EXPERIENCES', 'DIAGNOSED_WITH', 'PRESCRIBED', 'HAS_ALLERGY', 'INVESTIGATED_WITH', 'CONTRAINDICATED_WITH', 'CONFLICTS_WITH'],
+    example: 'DIAGNOSED_WITH',
+  })
+  @IsEnum(['EXPERIENCES', 'DIAGNOSED_WITH', 'PRESCRIBED', 'HAS_ALLERGY', 'INVESTIGATED_WITH', 'CONTRAINDICATED_WITH', 'CONFLICTS_WITH'])
+  type: 'EXPERIENCES' | 'DIAGNOSED_WITH' | 'PRESCRIBED' | 'HAS_ALLERGY' | 'INVESTIGATED_WITH' | 'CONTRAINDICATED_WITH' | 'CONFLICTS_WITH';
+
+  @ApiProperty({ required: false, example: {} })
+  @IsObject()
+  @IsOptional()
+  properties?: Record<string, any>;
 }

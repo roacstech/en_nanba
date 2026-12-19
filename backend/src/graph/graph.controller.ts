@@ -1,7 +1,7 @@
 import { Controller, Get, Post, Param, Body } from '@nestjs/common';
 import { ClinicalGraphService } from './clinical-graph.service';
 import { RadarService } from './radar.service';
-import { GraphNode, GraphRelationship } from '../common/interfaces/clinical.interface';
+import { CreateGraphNodeDto, CreateGraphRelationshipDto } from '../common/dto/clinical.dto';
 
 @Controller(['api/graph', 'graph'])
 export class GraphController {
@@ -21,12 +21,12 @@ export class GraphController {
   }
 
   @Post('node')
-  async addNode(@Body() node: GraphNode) {
+  async addNode(@Body() node: CreateGraphNodeDto) {
     return this.clinicalGraphService.addNode(node);
   }
 
   @Post('relationship')
-  async addRelationship(@Body() rel: GraphRelationship) {
+  async addRelationship(@Body() rel: CreateGraphRelationshipDto) {
     return this.clinicalGraphService.addRelationship(rel);
   }
 
