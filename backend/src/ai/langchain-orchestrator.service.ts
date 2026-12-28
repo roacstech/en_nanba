@@ -65,7 +65,9 @@ export class LangChainOrchestratorService {
       ...graphData.nodes.filter(n => n.label === 'Diagnosis').map(n => n.properties.name),
     ].join(' ');
 
-    const ragGuidelineChunks = await this.qdrantService.searchTerminology(queryTerms, undefined, 4);
+    const ragGuidelineChunks = queryTerms.trim().length > 0
+      ? await this.qdrantService.searchTerminology(queryTerms, undefined, 4)
+      : [];
 
     // 4. Construct LangChain Prompt Context
     const systemInstruction = `You are the EN NANBA Clinical Intelligence Core, an expert clinical decision support AI operating under strict medical evidence and safety guidelines.
@@ -100,7 +102,7 @@ CRITICAL INSTRUCTION: You MUST return a single, valid, strictly formatted JSON o
   "validationTimestamp": string
 }
 Keep every string concise (1 short sentence), with at most 2 differentialDiagnoses, 2 evidenceCitations, and 2 items per recommendedPlan array.
-STRICT GROUNDING: Base differentialDiagnoses and supportingEvidence ONLY on symptoms, vitals, and labs explicitly present in the case. NEVER invent unmentioned lab values (e.g. elevated blood glucose, BP > 140/90) or unrelated chronic conditions. If age/gender is stated in the encounter note, do NOT flag unknown age/gender as a contradiction.
+STRICT GROUNDING: Base differentialDiagnoses and supportingEvidence ONLY on symptoms, vitals, and labs explicitly present in the case. NEVER invent unmentioned lab values (e.g. elevated blood glucose, BP > 140/90) or force unrelated chronic conditions (such as Diabetes 5A11 or Angina BA40) when the note describes acute symptoms like fever or joint pain. If age/gender is stated in the encounter note, do NOT flag unknown age/gender as a contradiction.
 Do NOT include any markdown backticks or commentary outside the JSON.`;
 
     const demographicsLine = patient
