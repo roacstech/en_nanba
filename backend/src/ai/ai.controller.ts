@@ -15,6 +15,11 @@ export class AiController {
     return this.orchestrator.executeClinicalReasoning(dto.patientId, dto.clinicalNote);
   }
 
+  @Post('reasoning/general')
+  async runGeneralReasoning(@Body() body: { clinicalNote?: string; query?: string }) {
+    return this.orchestrator.executeClinicalReasoning(undefined as any, body.clinicalNote || body.query || '');
+  }
+
   @Post('mask-phi')
   async maskPhi(@Body() body: { text: string }) {
     return this.phiMasker.maskPatientData(body.text);

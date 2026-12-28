@@ -99,11 +99,11 @@ export interface PatientProfile {
   labObservations?: any[];
   imagingRecords?: any[];
   vitals: {
-    bloodPressure: string;
-    heartRate: number;
+    bloodPressure?: string;
+    heartRate?: number;
     bloodGlucose?: string;
-    oxygenSaturation: number;
-    bmi: number;
+    oxygenSaturation?: number;
+    bmi?: number;
   };
   createdAt: string;
   updatedAt: string;
