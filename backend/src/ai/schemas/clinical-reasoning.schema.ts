@@ -30,6 +30,11 @@ export const ClinicalReasoningResponseSchema = z.object({
     alternativeTherapies: z.array(z.string()).describe('Safe alternative medications with RxNorm codes'),
   }),
   safetyRiskLevel: z.enum(['CRITICAL', 'HIGH', 'MODERATE', 'LOW']),
+  missingInformation: z.array(z.object({
+    field: z.string().describe('Missing clinical parameter or symptom'),
+    importance: z.enum(['HIGH', 'MEDIUM', 'LOW']).describe('Clinical priority of the missing information'),
+    reason: z.string().describe('Why this information is needed for accurate assessment'),
+  })).optional().default([]),
   validationTimestamp: z.string(),
 });
 

@@ -101,6 +101,9 @@ CRITICAL INSTRUCTION: You MUST return a single, valid, strictly formatted JSON o
     "alternativeTherapies": string[]
   },
   "safetyRiskLevel": "CRITICAL"|"HIGH"|"MODERATE"|"LOW",
+  "missingInformation": [
+    { "field": string, "importance": "HIGH"|"MEDIUM"|"LOW", "reason": string }
+  ],
   "validationTimestamp": string
 }
 Keep every string concise (1 short sentence), with at most 2 differentialDiagnoses, 2 evidenceCitations, and 2 items per recommendedPlan array.
