@@ -2,7 +2,7 @@ import { Controller, Post, Body } from '@nestjs/common';
 import { ApiBody, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { LangChainOrchestratorService } from './langchain-orchestrator.service';
 import { PhiMaskerService } from './phi-masker.service';
-import { MaskPhiDto, RunReasoningDto } from '../common/dto/clinical.dto';
+import { MaskPhiDto, RunReasoningDto, GeneralReasoningDto } from '../common/dto/clinical.dto';
 
 @ApiTags('AI Orchestration & Reasoning (Gemini + LangChain)')
 @Controller(['api/ai', 'ai'])
@@ -19,8 +19,10 @@ export class AiController {
   }
 
   @Post('reasoning/general')
-  async runGeneralReasoning(@Body() body: { clinicalNote?: string; query?: string }) {
-    return this.orchestrator.executeClinicalReasoning(undefined as any, body.clinicalNote || body.query || '');
+  @ApiOperation({ summary: 'Run de-identified clinical reasoning without a patientId' })
+  @ApiBody({ type: GeneralReasoningDto })
+  async runGeneralReasoning(@Body() dto?: GeneralReasoningDto) {
+    return this.orchestrator.executeClinicalReasoning(undefined, dto?.clinicalNote || dto?.query || '');
   }
 
   @Post('mask-phi')

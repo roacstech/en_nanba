@@ -21,19 +21,19 @@ export class LangChainOrchestratorService {
   ) {}
 
   // Full Clinical Reasoning Pipeline: Context Fetch -> Graph Radar -> PHI Mask -> RAG -> Gemini -> Zod Validation
-  async executeClinicalReasoning(patientId: string, additionalClinicalNote?: string): Promise<{
+  async executeClinicalReasoning(patientId?: string, additionalClinicalNote?: string): Promise<{
     validatedResponse: ClinicalReasoningResponse;
     phiScrubbedTokensCount: number;
     ragContextItemsCount: number;
     graphNodesAnalyzed: number;
     deterministicRadarAlertsCount: number;
   }> {
-    this.logger.log(`Starting AI Orchestration pipeline for patient: ${patientId}`);
+    this.logger.log(`Starting AI Orchestration pipeline for ${patientId ? `patient: ${patientId}` : 'general clinical note'}`);
 
-    // 1. Fetch patient profile & graph
-    const patient = await this.postgresService.getPatientById(patientId);
-    const graphData = await this.neo4jService.getPatientGraph(patientId);
-    const radarAlerts = await this.radarService.evaluatePatientRadar(patientId);
+    // 1. Fetch patient profile & graph (only when patientId is provided)
+    const patient = patientId ? await this.postgresService.getPatientById(patientId) : null;
+    const graphData = patientId ? await this.neo4jService.getPatientGraph(patientId) : { nodes: [], relationships: [] };
+    const radarAlerts = patientId ? await this.radarService.evaluatePatientRadar(patientId) : [];
 
     // Format past medical history and remissions (e.g. Cancer, Blood Cancer)
     const pastHistory = (patient?.pastDiseases && patient.pastDiseases.length > 0)

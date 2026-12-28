@@ -119,6 +119,25 @@ export class RunReasoningDto {
   clinicalNote?: string;
 }
 
+export class GeneralReasoningDto {
+  @ApiProperty({
+    description: 'Clinical note or symptom description to analyze without a patientId',
+    example: '45-year-old male presenting with persistent dry cough and mild fever for 3 days.',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  clinicalNote?: string;
+
+  @ApiProperty({
+    description: 'Alternative query field for clinical reasoning',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  query?: string;
+}
+
 export class MaskPhiDto {
   @ApiProperty({
     description: 'Raw clinical note or narrative to de-identify before LLM processing',
