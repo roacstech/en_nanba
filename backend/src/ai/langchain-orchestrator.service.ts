@@ -107,7 +107,7 @@ CRITICAL INSTRUCTION: You MUST return a single, valid, strictly formatted JSON o
   "validationTimestamp": string
 }
 Keep every string concise (1 short sentence), with at most 2 differentialDiagnoses, 2 missingInformation items, 2 evidenceCitations, and 2 items per recommendedPlan array.
-STRICT GROUNDING: Base differentialDiagnoses and supportingEvidence ONLY on symptoms, vitals, and labs explicitly present in the case. Every differentialDiagnosis MUST have at least 1 supportingEvidence from the note—do NOT pad with unsupported diagnoses (e.g. Tuberculosis without cough/weight loss, or Diabetes/Angina without relevant findings). NEVER invent unmentioned lab values. If age/gender is stated in the encounter note, do NOT flag unknown age/gender as a contradiction.
+STRICT GROUNDING: Before generating any conditionName under differentialDiagnoses, perform a comprehensive, complaint-specific clinical gap analysis and populate missingInformation with the key missing history, exam, or vital parameters for that complaint. Base differentialDiagnoses and supportingEvidence ONLY on symptoms, vitals, and labs explicitly present in the case. Every differentialDiagnosis MUST have at least 1 supportingEvidence from the note—do NOT pad with unsupported diagnoses (e.g. Tuberculosis without cough/weight loss, or Diabetes/Angina without relevant findings). NEVER invent unmentioned lab values. If age/gender is stated in the encounter note, do NOT flag unknown age/gender as a contradiction.
 Do NOT include any markdown backticks or commentary outside the JSON.`;
 
     const demographicsLine = patient
@@ -163,10 +163,43 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
 
     const validatedResponse = validationResult.data;
 
-    // 6a. Ensure missingInformation is populated when key clinical parameters are absent
+    // 6a. Ensure missingInformation is populated with complaint-specific symptoms, associated symptoms & warning signs
     if (!validatedResponse.missingInformation || validatedResponse.missingInformation.length === 0) {
       const lowerNote = rawNote.toLowerCase();
       const missing: Array<{ field: string; importance: 'HIGH' | 'MEDIUM' | 'LOW'; reason: string }> = [];
+
+      if (/\b(fever|febrile|pyrexia|chills|joint|arthralgia|body\s*pain)\b/i.test(lowerNote)) {
+        if (!/\b(temp|temperature|°f|°c|\d{2,3}(\.\d)?\s*(f|c))\b/i.test(lowerNote)) {
+          missing.push({ field: 'temperature', importance: 'HIGH', reason: 'Objective fever measurement is unavailable' });
+        }
+        if (!/\b(swelling|swollen|redness|erythema|warmth)\b/i.test(lowerNote)) {
+          missing.push({ field: 'jointSwelling', importance: 'MEDIUM', reason: 'Needed to characterize inflammatory joint involvement' });
+        }
+        if (!/\b(rash|petechiae|spots|skin)\b/i.test(lowerNote)) {
+          missing.push({ field: 'rash', importance: 'HIGH', reason: 'Skin rash or petechiae assessment is needed for infectious/rheumatic evaluation' });
+        }
+        if (!/\b(vomit|vomiting|nausea|hydration|oral intake)\b/i.test(lowerNote)) {
+          missing.push({ field: 'vomiting', importance: 'HIGH', reason: 'Important for hydration and warning sign assessment' });
+        }
+      } else if (/\b(cough|breath|dyspnea|wheez|sputum|chest)\b/i.test(lowerNote)) {
+        if (!/\b(spo2|oxygen|saturation)\b/i.test(lowerNote)) {
+          missing.push({ field: 'oxygenSaturation', importance: 'HIGH', reason: 'SpO2 is needed to assess respiratory compromise' });
+        }
+        if (!/\b(blood|hemoptysis)\b/i.test(lowerNote)) {
+          missing.push({ field: 'hemoptysis', importance: 'HIGH', reason: 'Red-flag symptom needed to rule out severe pulmonary pathology' });
+        }
+        if (!/\b(temp|temperature|fever)\b/i.test(lowerNote)) {
+          missing.push({ field: 'temperature', importance: 'MEDIUM', reason: 'Needed to evaluate infectious etiology' });
+        }
+      } else if (/\b(urin|dysuria|epigastric|abdom|stomach|nausea|bloat)\b/i.test(lowerNote)) {
+        if (!/\b(vomit|hematemesis|blood in stool|melena)\b/i.test(lowerNote)) {
+          missing.push({ field: 'vomitingOrBleeding', importance: 'HIGH', reason: 'Warning signs needed to assess GI/urinary severity' });
+        }
+        if (!/\b(fever|chills|flank)\b/i.test(lowerNote)) {
+          missing.push({ field: 'feverAndFlankPain', importance: 'HIGH', reason: 'Needed to rule out systemic or upper tract involvement' });
+        }
+      }
+
       if (!patient?.vitals?.bloodPressure && !/\b(bp|blood pressure|\d{2,3}\/\d{2,3})\b/i.test(lowerNote)) {
         missing.push({
           field: 'bloodPressure',
@@ -174,21 +207,8 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
           reason: 'Blood pressure measurement is unavailable for hemodynamic assessment',
         });
       }
-      if (!/\b(temp|temperature|°f|°c|\d{2,3}(\.\d)?\s*(f|c))\b/i.test(lowerNote)) {
-        missing.push({
-          field: 'temperature',
-          importance: 'HIGH',
-          reason: 'Objective temperature measurement is unavailable',
-        });
-      }
-      if (!/\b(day|days|week|weeks|month|months|hour|hours|duration)\b/i.test(lowerNote)) {
-        missing.push({
-          field: 'symptomDuration',
-          importance: 'MEDIUM',
-          reason: 'Duration of symptoms is needed to narrow differential diagnosis',
-        });
-      }
-      validatedResponse.missingInformation = missing.slice(0, 3);
+
+      validatedResponse.missingInformation = missing.slice(0, 4);
     }
 
     // 6b. Remove unsupported differentialDiagnoses (empty supportingEvidence) and ground icdCode against ICD-11
