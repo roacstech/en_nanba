@@ -100,12 +100,16 @@ CRITICAL INSTRUCTION: You MUST return a single, valid, strictly formatted JSON o
   "validationTimestamp": string
 }
 Keep every string concise (1 short sentence), with at most 2 differentialDiagnoses, 2 evidenceCitations, and 2 items per recommendedPlan array.
+STRICT GROUNDING: Base differentialDiagnoses and supportingEvidence ONLY on symptoms, vitals, and labs explicitly present in the case. NEVER invent unmentioned lab values (e.g. elevated blood glucose, BP > 140/90) or unrelated chronic conditions. If age/gender is stated in the encounter note, do NOT flag unknown age/gender as a contradiction.
 Do NOT include any markdown backticks or commentary outside the JSON.`;
+
+    const demographicsLine = patient
+      ? `Patient Token: ${maskResult.tokensMap['[EN_NANBA_ID_REDACTED]'] ? '[EN_NANBA_ID_REDACTED]' : patientId}\nAge: ${patient.age ?? 'Not specified'}, Gender: ${patient.gender ?? 'Not specified'}`
+      : `Demographics: Extract directly from the Sanitized Encounter Notes below (if stated there, do not mark as unknown).`;
 
     const promptPayload = `
 DE-IDENTIFIED CLINICAL CASE:
-Patient Token: ${maskResult.tokensMap['[EN_NANBA_ID_REDACTED]'] ? '[EN_NANBA_ID_REDACTED]' : patientId}
-Age: ${patient?.age || 50}, Gender: ${patient?.gender || 'Unknown'}
+${demographicsLine}
 Sanitized Encounter Notes: ${maskResult.sanitizedText}
 
 ACTIVE CLINICAL GRAPH NODES:
