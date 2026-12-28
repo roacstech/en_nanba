@@ -5,6 +5,7 @@ import { QdrantService } from '../database/qdrant.service';
 import { Neo4jService } from '../database/neo4j.service';
 import { PostgresService } from '../database/postgres.service';
 import { RadarService } from '../graph/radar.service';
+import { ExternalTerminologiesService } from '../normalization/external-terminologies.service';
 import { ClinicalReasoningResponseSchema, ClinicalReasoningResponse } from './schemas/clinical-reasoning.schema';
 
 @Injectable()
@@ -13,11 +14,12 @@ export class LangChainOrchestratorService {
 
   constructor(
     private phiMasker: PhiMaskerService,
-     private llmService: LlmService,
+    private llmService: LlmService,
     private qdrantService: QdrantService,
     private neo4jService: Neo4jService,
     private postgresService: PostgresService,
     private radarService: RadarService,
+    private externalTerminologies: ExternalTerminologiesService,
   ) {}
 
   // Full Clinical Reasoning Pipeline: Context Fetch -> Graph Radar -> PHI Mask -> RAG -> Gemini -> Zod Validation
@@ -157,6 +159,22 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
     }
 
     const validatedResponse = validationResult.data;
+
+    // 6b. Ground differentialDiagnoses icdCode against official ICD-11 catalog
+    if (Array.isArray(validatedResponse.differentialDiagnoses)) {
+      for (const diag of validatedResponse.differentialDiagnoses) {
+        if (diag.conditionName) {
+          try {
+            const icdMatch = await this.externalTerminologies.verifyIcd11(diag.conditionName);
+            if (icdMatch?.matched && icdMatch.code) {
+              diag.icdCode = icdMatch.code;
+            }
+          } catch {
+            // Keep original code if lookup fails
+          }
+        }
+      }
+    }
 
     // 7. Log AI generated insights into PostgreSQL Evidence Ledger
     for (const contra of validatedResponse.contradictionsIdentified) {
