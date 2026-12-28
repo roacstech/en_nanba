@@ -106,7 +106,7 @@ CRITICAL INSTRUCTION: You MUST return a single, valid, strictly formatted JSON o
   ],
   "validationTimestamp": string
 }
-Keep every string concise (1 short sentence), with at most 2 differentialDiagnoses, 2 evidenceCitations, and 2 items per recommendedPlan array.
+Keep every string concise (1 short sentence), with at most 2 differentialDiagnoses, 2 missingInformation items, 2 evidenceCitations, and 2 items per recommendedPlan array.
 STRICT GROUNDING: Base differentialDiagnoses and supportingEvidence ONLY on symptoms, vitals, and labs explicitly present in the case. NEVER invent unmentioned lab values (e.g. elevated blood glucose, BP > 140/90) or force unrelated chronic conditions (such as Diabetes 5A11 or Angina BA40) when the note describes acute symptoms like fever or joint pain. If age/gender is stated in the encounter note, do NOT flag unknown age/gender as a contradiction.
 Do NOT include any markdown backticks or commentary outside the JSON.`;
 
@@ -163,20 +163,22 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
 
     const validatedResponse = validationResult.data;
 
-    // 6b. Ground differentialDiagnoses icdCode against official ICD-11 catalog
+    // 6b. Ground differentialDiagnoses icdCode against official ICD-11 catalog in parallel
     if (Array.isArray(validatedResponse.differentialDiagnoses)) {
-      for (const diag of validatedResponse.differentialDiagnoses) {
-        if (diag.conditionName) {
-          try {
-            const icdMatch = await this.externalTerminologies.verifyIcd11(diag.conditionName);
-            if (icdMatch?.matched && icdMatch.code) {
-              diag.icdCode = icdMatch.code;
+      await Promise.all(
+        validatedResponse.differentialDiagnoses.map(async (diag) => {
+          if (diag.conditionName) {
+            try {
+              const icdMatch = await this.externalTerminologies.verifyIcd11(diag.conditionName);
+              if (icdMatch?.matched && icdMatch.code) {
+                diag.icdCode = icdMatch.code;
+              }
+            } catch {
+              // Keep original code if lookup fails
             }
-          } catch {
-            // Keep original code if lookup fails
           }
-        }
-      }
+        }),
+      );
     }
 
     // 7. Log AI generated insights into PostgreSQL Evidence Ledger
