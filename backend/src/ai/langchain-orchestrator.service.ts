@@ -163,6 +163,34 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
 
     const validatedResponse = validationResult.data;
 
+    // 6a. Ensure missingInformation is populated when key clinical parameters are absent
+    if (!validatedResponse.missingInformation || validatedResponse.missingInformation.length === 0) {
+      const lowerNote = rawNote.toLowerCase();
+      const missing: Array<{ field: string; importance: 'HIGH' | 'MEDIUM' | 'LOW'; reason: string }> = [];
+      if (!patient?.vitals?.bloodPressure && !/\b(bp|blood pressure|\d{2,3}\/\d{2,3})\b/i.test(lowerNote)) {
+        missing.push({
+          field: 'bloodPressure',
+          importance: 'HIGH',
+          reason: 'Blood pressure measurement is unavailable for hemodynamic assessment',
+        });
+      }
+      if (!/\b(temp|temperature|°f|°c|\d{2,3}(\.\d)?\s*(f|c))\b/i.test(lowerNote)) {
+        missing.push({
+          field: 'temperature',
+          importance: 'HIGH',
+          reason: 'Objective temperature measurement is unavailable',
+        });
+      }
+      if (!/\b(day|days|week|weeks|month|months|hour|hours|duration)\b/i.test(lowerNote)) {
+        missing.push({
+          field: 'symptomDuration',
+          importance: 'MEDIUM',
+          reason: 'Duration of symptoms is needed to narrow differential diagnosis',
+        });
+      }
+      validatedResponse.missingInformation = missing.slice(0, 3);
+    }
+
     // 6b. Ground differentialDiagnoses icdCode against official ICD-11 catalog in parallel
     if (Array.isArray(validatedResponse.differentialDiagnoses)) {
       await Promise.all(
