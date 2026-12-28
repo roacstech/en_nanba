@@ -13,7 +13,7 @@ export class PhiMaskerService {
 
   // Masks Protected Health Information (PHI) & PII to satisfy healthcare compliance
   maskPatientData(text: string, patient?: PatientProfile | null): MaskResult {
-    let sanitized = text;
+    let sanitized = typeof text === 'string' ? text : '';
     const tokensMap: Record<string, string> = {};
     let count = 0;
 
@@ -41,8 +41,8 @@ export class PhiMaskerService {
       }
     }
 
-    // 2. Generic Phone Number Masking (e.g. +91 98401 23456 or 9840123456)
-    const phoneRegex = /(\+?\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}/g;
+    // 2. Generic Phone Number Masking (supports US 3-3-4 and Indian/intl 5-5 / 10-digit formats, e.g. +91 98401 23456)
+    const phoneRegex = /(?:(?:\+\d{1,3}[-.\s]?|\b\d{1,3}[-.\s]+))?(?:\(\d{3}\)[-.\s]?\d{3}[-.\s]?\d{4}\b|\b\d{3}[-.\s]?\d{3}[-.\s]?\d{4}\b|\b\d{5}[-.\s]?\d{5}\b)/g;
     sanitized = sanitized.replace(phoneRegex, match => {
       count++;
       return '[PHONE_REDACTED]';

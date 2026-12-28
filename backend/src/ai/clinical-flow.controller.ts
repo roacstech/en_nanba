@@ -1,27 +1,18 @@
 import { Controller, Post, Body } from '@nestjs/common';
 import { ClinicalFlowService } from './clinical-flow.service';
-import { ClinicalFlowExecutePayload } from '../common/interfaces/clinical.interface';
+import { ExecuteClinicalFlowDto, ClinicalFlowDecisionDto } from '../common/dto/clinical.dto';
 
 @Controller(['api/clinical-flow', 'clinical-flow'])
 export class ClinicalFlowController {
   constructor(private readonly clinicalFlowService: ClinicalFlowService) {}
 
   @Post('execute')
-  async executeFlow(@Body() payload: ClinicalFlowExecutePayload) {
+  async executeFlow(@Body() payload: ExecuteClinicalFlowDto) {
     return this.clinicalFlowService.executeFlow(payload);
   }
 
   @Post('decision')
-  async recordDecision(
-    @Body()
-    body: {
-      patientId: string;
-      decision: 'ACCEPT' | 'MODIFY' | 'REJECT';
-      doctorName: string;
-      notes?: string;
-      signature?: string;
-    },
-  ) {
+  async recordDecision(@Body() body: ClinicalFlowDecisionDto) {
     return this.clinicalFlowService.recordDecision(body);
   }
 }
