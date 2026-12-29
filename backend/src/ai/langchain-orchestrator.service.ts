@@ -381,18 +381,33 @@ Rules:
     candidateItems: MissingInformationItem[],
   ): MissingInformationItem[] {
     const lowerNote = rawNote.toLowerCase();
+    const isExplicitlyAbsent = (vitalPattern: string): boolean => {
+      const before = new RegExp(
+        `\\b(?:no|without|missing|unavailable|not\\s+available|not\\s+recorded|not\\s+measured|not\\s+checked|unknown|pending)\\s+(?:recent\\s+)?(?:${vitalPattern})\\b`,
+        'i',
+      );
+      const after = new RegExp(
+        `\\b(?:${vitalPattern})\\b[^.;\\n]{0,25}\\b(?:unavailable|not\\s+available|not\\s+recorded|not\\s+measured|missing|unknown|n\\/a)\\b`,
+        'i',
+      );
+      return before.test(lowerNote) || after.test(lowerNote);
+    };
+
     const hasTemperature =
-      /\b(temp|temperature|fever|afebrile|normothermic|febrile|pyrexia)\b/i.test(lowerNote) ||
+      (!isExplicitlyAbsent('temp(?:erature)?') &&
+        /\b(temp|temperature|fever|afebrile|normothermic|febrile|pyrexia)\b/i.test(lowerNote)) ||
       /(?:^|[\s,(])\d+(?:\.\d+)?\s*°\s*[fc]\b/i.test(lowerNote) ||
       /\b(?:9[4-9]|10[0-9])(?:\.\d+)?\s*°?\s*f\b/i.test(lowerNote) ||
       /\b(?:3[4-9]|4[0-3])(?:\.\d+)?\s*°?\s*c\b/i.test(lowerNote);
     const hasSpO2 =
       Boolean(patient?.vitals?.oxygenSaturation) ||
-      /\b(spo2|sp02|o2\s*sat|oxygen(?:\s*saturation)?|pulse\s*ox(?:imetry)?)\b/i.test(lowerNote);
+      (!isExplicitlyAbsent('spo2|sp02|o2\\s*sat|oxygen(?:\\s*saturation)?|pulse\\s*ox(?:imetry)?') &&
+        /\b(spo2|sp02|o2\s*sat|oxygen(?:\s*saturation)?|pulse\s*ox(?:imetry)?)\b/i.test(lowerNote));
     const hasHemoptysis = /\b(blood|hemoptysis)\b/i.test(lowerNote);
     const hasBloodPressure =
       Boolean(patient?.vitals?.bloodPressure) ||
-      /\b(bp|blood\s*pressure|\d{2,3}\s*\/\s*\d{2,3})\b/i.test(lowerNote);
+      (!isExplicitlyAbsent('bp|blood\\s*pressure') &&
+        /\b(bp|blood\s*pressure|\d{2,3}\s*\/\s*\d{2,3})\b/i.test(lowerNote));
 
     const bpClinicallyIndicated =
       (patient?.chronicConditions?.length ?? 0) > 0 ||
@@ -425,6 +440,18 @@ Rules:
 
     const missing: MissingInformationItem[] = [];
 
+    if (/\b(cough|breath|dyspnea|wheez|sputum|chest)\b/i.test(lowerNote)) {
+      if (!hasSpO2) {
+        missing.push({ field: 'oxygenSaturation', importance: 'HIGH', reason: 'SpO2 is needed to assess respiratory compromise' });
+      }
+      if (!hasHemoptysis) {
+        missing.push({ field: 'hemoptysis', importance: 'HIGH', reason: 'Red-flag symptom needed to rule out severe pulmonary pathology' });
+      }
+      if (!hasTemperature) {
+        missing.push({ field: 'temperature', importance: 'MEDIUM', reason: 'Needed to evaluate infectious etiology' });
+      }
+    }
+
     if (/\b(fever|febrile|pyrexia|chills|joint|arthralgia|body\s*pain)\b/i.test(lowerNote)) {
       if (!hasTemperature) {
         missing.push({ field: 'temperature', importance: 'HIGH', reason: 'Objective fever measurement is unavailable' });
@@ -438,17 +465,9 @@ Rules:
       if (!/\b(vomit|vomiting|nausea|hydration|oral intake)\b/i.test(lowerNote)) {
         missing.push({ field: 'vomiting', importance: 'HIGH', reason: 'Important for hydration and warning sign assessment' });
       }
-    } else if (/\b(cough|breath|dyspnea|wheez|sputum|chest)\b/i.test(lowerNote)) {
-      if (!hasSpO2) {
-        missing.push({ field: 'oxygenSaturation', importance: 'HIGH', reason: 'SpO2 is needed to assess respiratory compromise' });
-      }
-      if (!hasHemoptysis) {
-        missing.push({ field: 'hemoptysis', importance: 'HIGH', reason: 'Red-flag symptom needed to rule out severe pulmonary pathology' });
-      }
-      if (!hasTemperature) {
-        missing.push({ field: 'temperature', importance: 'MEDIUM', reason: 'Needed to evaluate infectious etiology' });
-      }
-    } else if (/\b(urin|dysuria|epigastric|abdom|stomach|nausea|bloat)\b/i.test(lowerNote)) {
+    }
+
+    if (/\b(urin|dysuria|epigastric|abdom|stomach|nausea|bloat)\b/i.test(lowerNote)) {
       if (!/\b(vomit|hematemesis|blood in stool|melena)\b/i.test(lowerNote)) {
         missing.push({ field: 'vomitingOrBleeding', importance: 'HIGH', reason: 'Warning signs needed to assess GI/urinary severity' });
       }
