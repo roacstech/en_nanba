@@ -252,7 +252,7 @@ Return ONLY a single valid JSON object adhering strictly to this schema:
 Rules:
 1. patientSummary: 1 short sentence summarizing the patient presentation.
 2. keyFindings: REQUIRED non-empty array of 1 to 4 concise clinical facts explicitly mentioned in the note or vitals (e.g. "Cold and cough for 3 days", "Body temperature 99°F"). Never return an empty array when details exist, and never invent unstated age, gender, vitals, or labs.
-3. missingInformation: List 1 to 3 specific individual clinical parameters or red-flag symptoms NOT already documented in the note (do not lump multiple vitals into "vital signs" and give a brief clinical reason rather than "not mentioned"). Omit bloodPressure for mild uncomplicated cold/cough cases without hemodynamic symptoms.
+3. missingInformation: List 1 to 3 specific individual clinical parameters or red-flag symptoms (such as SpO2, hemoptysis, breathlessness, rash, or hydration status) that are absent from the note. Every reason MUST explain the clinical safety or diagnostic value; never output age/gender/duration when already stated, and never lump multiple parameters together. Omit bloodPressure for mild uncomplicated cold/cough cases without hemodynamic symptoms.
 4. Keep every string concise. Do NOT include markdown backticks or commentary outside the JSON.`;
 
     const demographicsLine = patient
@@ -408,18 +408,35 @@ Rules:
       Boolean(patient?.vitals?.bloodPressure) ||
       (!isExplicitlyAbsent('bp|blood\\s*pressure') &&
         /\b(bp|blood\s*pressure|\d{2,3}\s*\/\s*\d{2,3})\b/i.test(lowerNote));
+    const hasAge =
+      Boolean(patient?.age) ||
+      /\b\d{1,3}\s*(?:-|\s)?(?:year|yr|month|mo|week|wk|day)s?(?:\s*-\s*old|\s+old)?\b|\b\d{1,3}\s*[mf]\b/i.test(lowerNote);
+    const hasGender =
+      Boolean(patient?.gender) ||
+      /\b(male|female|man|woman|boy|girl)\b/i.test(lowerNote);
+    const hasDuration =
+      /\b(?:\d+|one|two|three|four|five|six|seven|several|few)\s+(?:day|days|week|weeks|month|months|hour|hours)\b/i.test(lowerNote);
 
     const bpClinicallyIndicated =
       (patient?.chronicConditions?.length ?? 0) > 0 ||
       /\b(?:hypertens\w*|hypotens\w*|dizz\w*|vertigo|syncope|faint\w*|chest\s*pain|angina|palpitat\w*|shortness\s+of\s+breath|dyspnea|orthopnea|edema|cardiac|heart|stroke|diabet\w*|kidney|renal|sepsis|shock)\b/i.test(lowerNote);
 
-    const shouldExcludeItem = (field: string): boolean => {
-      const f = field.toLowerCase();
+    const isLazyReason = (reason: string): boolean =>
+      /^(?:not\s+(?:mentioned|stated|provided|documented|specified|available)(?:\s+in\s+(?:the\s+)?(?:clinical\s+)?note)?|missing|n\/a|unknown)\.?$/i.test(
+        reason.trim(),
+      );
+
+    const shouldExcludeItem = (item: MissingInformationItem): boolean => {
+      const f = (item.field || '').toLowerCase();
       if (/^vital\s*signs\b/.test(f)) return true;
+      if (/\bage\b/.test(f) && hasAge) return true;
+      if (/\b(gender|sex)\b/.test(f) && hasGender) return true;
+      if (/\bduration\b/.test(f) && hasDuration) return true;
       if (/temp|fever/.test(f) && hasTemperature) return true;
       if (/spo2|oxygen/.test(f) && hasSpO2) return true;
       if (/hemoptysis/.test(f) && hasHemoptysis) return true;
       if (/(bp|blood.?pressure|hemodynamic)/.test(f) && (hasBloodPressure || !bpClinicallyIndicated)) return true;
+      if (isLazyReason(item.reason || '')) return true;
       return false;
     };
 
@@ -427,7 +444,7 @@ Rules:
       const seen = new Set<string>();
       return items.filter(item => {
         const key = (item.field || '').trim().toLowerCase();
-        if (!key || seen.has(key) || shouldExcludeItem(key)) return false;
+        if (!key || seen.has(key) || shouldExcludeItem(item)) return false;
         seen.add(key);
         return true;
       });
