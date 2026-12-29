@@ -19,12 +19,17 @@ export const MissingInformationItemSchema = z.object({
   field: z.string().describe('Missing clinical parameter or symptom'),
   importance: z.enum(['HIGH', 'MEDIUM', 'LOW']).describe('Clinical priority of the missing information'),
   reason: z.string().describe('Why this information is needed for accurate assessment'),
+  question: z.string().optional().describe('Question to ask the patient or clinician to gather this parameter'),
 });
 
 export const MissingInformationResponseSchema = z.object({
+  sessionId: z.string().optional(),
+  round: z.number().optional(),
+  isComplete: z.boolean().optional(),
   patientSummary: z.string().describe('Concise de-identified clinical synthesis of the patient case'),
   keyFindings: z.array(z.string()).describe('Salient clinical symptoms, vitals, and findings'),
   missingInformation: z.array(MissingInformationItemSchema).optional().default([]),
+  compiledClinicalNote: z.string().optional(),
 });
 
 export const ClinicalReasoningResponseSchema = z.object({

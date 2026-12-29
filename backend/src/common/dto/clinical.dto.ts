@@ -117,6 +117,14 @@ export class RunReasoningDto {
   @IsString()
   @IsOptional()
   clinicalNote?: string;
+
+  @ApiProperty({
+    description: 'Optional completed intake sessionId to reuse compiled answers without re-asking them',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  sessionId?: string;
 }
 
 export class GeneralReasoningDto {
@@ -130,6 +138,14 @@ export class GeneralReasoningDto {
   clinicalNote?: string;
 
   @ApiProperty({
+    description: 'Optional completed intake sessionId to reuse compiled answers without re-asking them',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  sessionId?: string;
+
+  @ApiProperty({
     description: 'Alternative query field for clinical reasoning',
     required: false,
   })
@@ -140,13 +156,36 @@ export class GeneralReasoningDto {
 
 export class MissingInformationDto {
   @ApiProperty({
-    description: 'Clinical note or symptom description to evaluate for missing clinical information',
-    example: '10-year-old female with cold and cough for 3 days, 99°F',
+    description: 'Existing session ID to continue a Q&A intake loop (omit on first call to start a new session)',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  sessionId?: string;
+
+  @ApiProperty({
+    description: 'Clinical note or symptom description (required when starting a new session without patientId)',
+    example: 'I have fever',
     required: false,
   })
   @IsString()
   @IsOptional()
   clinicalNote?: string;
+
+  @ApiProperty({
+    description: 'Answers to previously asked missingInformation items (map { field: answer } or array [{ field, answer }])',
+    required: false,
+  })
+  @IsOptional()
+  answers?: Record<string, string> | Array<{ field: string; answer: string }>;
+
+  @ApiProperty({
+    description: 'Single free-text answer when continuing an existing session',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  answer?: string;
 
   @ApiProperty({
     description: 'Optional Patient ID to include stored profile demographics and vitals',

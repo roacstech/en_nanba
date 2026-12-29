@@ -10,30 +10,37 @@ export class AiController {
   constructor(
     private readonly orchestrator: LangChainOrchestratorService,
     private readonly phiMasker: PhiMaskerService,
-  ) {}
+  ) { }
 
   @Post('reasoning')
   @ApiOperation({ summary: 'Run de-identified clinical reasoning via nanba-clinical LLM' })
   async runReasoning(@Body() dto: RunReasoningDto) {
-    return this.orchestrator.executeClinicalReasoning(dto.patientId, dto.clinicalNote);
+    return this.orchestrator.executeClinicalReasoning(dto.patientId, dto.clinicalNote, dto.sessionId);
   }
 
   @Post('reasoning/general')
   @ApiOperation({ summary: 'Run de-identified clinical reasoning without a patientId' })
   @ApiBody({ type: GeneralReasoningDto })
   async runGeneralReasoning(@Body() dto?: GeneralReasoningDto) {
-    return this.orchestrator.executeClinicalReasoning(undefined, dto?.clinicalNote || dto?.query || '');
+    return this.orchestrator.executeClinicalReasoning(
+      undefined,
+      dto?.clinicalNote || dto?.query || '',
+      dto?.sessionId,
+    );
   }
 
   @Post('missing-information')
   @ApiOperation({
-    summary: 'Fast endpoint returning only patientSummary, keyFindings, and missingInformation',
+    summary: 'Session-based clinical intake loop returning patientSummary, keyFindings, and missingInformation questions',
   })
   @ApiBody({ type: MissingInformationDto })
   async getMissingInformation(@Body() dto?: MissingInformationDto) {
     return this.orchestrator.executeMissingInformationAnalysis(
       dto?.patientId,
       dto?.clinicalNote || dto?.query,
+      dto?.sessionId,
+      dto?.answers,
+      dto?.answer,
     );
   }
 

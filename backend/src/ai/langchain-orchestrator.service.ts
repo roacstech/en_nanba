@@ -1,4 +1,4 @@
-import { BadGatewayException, BadRequestException, Injectable, Logger } from '@nestjs/common';
+import { BadGatewayException, BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PhiMaskerService } from './phi-masker.service';
 import { LlmService } from '../llm/llm.service';
 import { QdrantService } from '../database/qdrant.service';
@@ -14,9 +14,23 @@ import {
   MissingInformationItem,
 } from './schemas/clinical-reasoning.schema';
 
+interface IntakeSession {
+  id: string;
+  patientId?: string;
+  baseNote: string;
+  answeredFields: Record<string, { label: string; value: string }>;
+  extraNotes: string[];
+  lastAskedFields: string[];
+  round: number;
+  updatedAt: number;
+}
+
 @Injectable()
 export class LangChainOrchestratorService {
   private readonly logger = new Logger(LangChainOrchestratorService.name);
+  private readonly intakeSessions = new Map<string, IntakeSession>();
+  private static readonly SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+  private static readonly MAX_LOOP_ROUNDS = 4;
 
   constructor(
     private phiMasker: PhiMaskerService,
@@ -29,19 +43,37 @@ export class LangChainOrchestratorService {
   ) {}
 
   // Full Clinical Reasoning Pipeline: Context Fetch -> Graph Radar -> PHI Mask -> RAG -> Gemini -> Zod Validation
-  async executeClinicalReasoning(patientId?: string, additionalClinicalNote?: string): Promise<{
+  async executeClinicalReasoning(
+    patientId?: string,
+    additionalClinicalNote?: string,
+    sessionId?: string,
+  ): Promise<{
     validatedResponse: ClinicalReasoningResponse;
     phiScrubbedTokensCount: number;
     ragContextItemsCount: number;
     graphNodesAnalyzed: number;
     deterministicRadarAlertsCount: number;
   }> {
-    this.logger.log(`Starting AI Orchestration pipeline for ${patientId ? `patient: ${patientId}` : 'general clinical note'}`);
+    let intakeSession: IntakeSession | null = null;
+    if (sessionId) {
+      intakeSession =
+        this.intakeSessions.get(sessionId) ||
+        (await this.postgresService.getIntakeSession?.<IntakeSession>(sessionId)) ||
+        null;
+      if (!intakeSession) {
+        throw new NotFoundException(`Intake session '${sessionId}' not found or expired.`);
+      }
+    }
+
+    const activePatientId = patientId || intakeSession?.patientId;
+    this.logger.log(
+      `Starting AI Orchestration pipeline for ${activePatientId ? `patient: ${activePatientId}` : 'general clinical note'}`,
+    );
 
     // 1. Fetch patient profile & graph (only when patientId is provided)
-    const patient = patientId ? await this.postgresService.getPatientById(patientId) : null;
-    const graphData = patientId ? await this.neo4jService.getPatientGraph(patientId) : { nodes: [], relationships: [] };
-    const radarAlerts = patientId ? await this.radarService.evaluatePatientRadar(patientId) : [];
+    const patient = activePatientId ? await this.postgresService.getPatientById(activePatientId) : null;
+    const graphData = activePatientId ? await this.neo4jService.getPatientGraph(activePatientId) : { nodes: [], relationships: [] };
+    const radarAlerts = activePatientId ? await this.radarService.evaluatePatientRadar(activePatientId) : [];
 
     // Format past medical history and remissions (e.g. Cancer, Blood Cancer)
     const pastHistory = (patient?.pastDiseases && patient.pastDiseases.length > 0)
@@ -61,7 +93,10 @@ export class LangChainOrchestratorService {
     const allergiesStr = cleanedAllergies.length > 0 ? cleanedAllergies.join(', ') : 'None documented';
 
     // 2. PHI / PII Masking: De-identify all patient identifiers
-    const rawNote = additionalClinicalNote || 
+    const sessionNote = intakeSession ? this.composeSessionNote(intakeSession) : '';
+    const rawNote =
+      additionalClinicalNote?.trim() ||
+      sessionNote ||
       `Patient presenting for clinical evaluation. Active chronic conditions: ${patient?.chronicConditions?.join(', ') || 'None'}. Past Medical History / Remissions: ${pastHistory}. Known allergies: ${allergiesStr}. Vitals: BP ${patient?.vitals?.bloodPressure || 'N/A'}, HR ${patient?.vitals?.heartRate || 'N/A'} bpm.`;
 
     const maskResult = this.phiMasker.maskPatientData(rawNote, patient);
@@ -84,6 +119,7 @@ Your role is to analyze de-identified clinical graph data, detect contraindicati
 STRICT CLINICAL EVIDENCE & VITAL FIDELITY RULES:
 1. NEVER invent, fabricate, or alter the patient's vitals. 
    - A blood pressure of 120/80 mmHg is strictly NORMAL. Do NOT state the patient has "High Blood Pressure" or "BP > 140/90" unless their provided BP reading is actually elevated above 135/85.
+   - An oxygen saturation (SpO2) >= 95% is strictly NORMAL. Do NOT claim inadequate oxygen therapy or prescribe supplemental oxygen unless hypoxemia (SpO2 < 94%) or active oxygen therapy is explicitly documented.
    - Do NOT diagnose Essential Hypertension unless explicitly documented under active chronic conditions or supported by elevated BP readings.
 2. LAB INTEGRITY: Do NOT invent lab values (such as eGFR) not provided in the case narrative.
 3. ALLERGY ACCURACY: Only identify verified allergens (e.g. Penicillin) as contraindications. Never invent imaginary drug names.
@@ -117,7 +153,7 @@ STRICT GROUNDING: Before generating any conditionName under differentialDiagnose
 Do NOT include any markdown backticks or commentary outside the JSON.`;
 
     const demographicsLine = patient
-      ? `Patient Token: ${maskResult.tokensMap['[EN_NANBA_ID_REDACTED]'] ? '[EN_NANBA_ID_REDACTED]' : patientId}\nAge: ${patient.age ?? 'Not specified'}, Gender: ${patient.gender ?? 'Not specified'}`
+      ? `Patient Token: ${maskResult.tokensMap['[EN_NANBA_ID_REDACTED]'] ? '[EN_NANBA_ID_REDACTED]' : activePatientId}\nAge: ${patient.age ?? 'Not specified'}, Gender: ${patient.gender ?? 'Not specified'}`
       : `Demographics: Extract directly from the Sanitized Encounter Notes below (if stated there, do not mark as unknown).`;
 
     const promptPayload = `
@@ -157,16 +193,24 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
     const validatedResponse = validationResult.data;
 
     // 6a. Ensure keyFindings and missingInformation are populated and consistent with the case
+    const answeredExcludeSet = intakeSession
+      ? new Set(Object.keys(intakeSession.answeredFields))
+      : undefined;
     validatedResponse.keyFindings = this.resolveKeyFindings(
       maskResult.sanitizedText,
       patient,
       validatedResponse.keyFindings || [],
     );
-    validatedResponse.missingInformation = this.resolveMissingInformation(
-      rawNote,
-      patient,
-      validatedResponse.missingInformation || [],
-    );
+    const intakeCompleted = Boolean(intakeSession && intakeSession.lastAskedFields.length === 0);
+    validatedResponse.missingInformation = intakeCompleted
+      ? []
+      : this.resolveMissingInformation(
+          rawNote,
+          patient,
+          validatedResponse.missingInformation || [],
+          answeredExcludeSet,
+        );
+    validatedResponse.validationTimestamp = new Date().toISOString();
 
     // 6b. Remove unsupported differentialDiagnoses (empty supportingEvidence) and ground icdCode against ICD-11
     if (Array.isArray(validatedResponse.differentialDiagnoses)) {
@@ -216,29 +260,66 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
   }
 
   /**
-   * Lightweight clinical gap endpoint returning only patientSummary, keyFindings, and missingInformation.
-   * Skips RAG, Neo4j graph, Radar, ICD-11 lookups, and ledger writes, and caps LLM output to ~350 tokens
-   * for significantly faster turnaround.
+   * Session-based clinical gap intake loop returning patientSummary, keyFindings,
+   * and actionable missingInformation questions until all required details are collected.
    */
   async executeMissingInformationAnalysis(
     patientId?: string,
     additionalClinicalNote?: string,
+    sessionId?: string,
+    answers?: Record<string, string> | Array<{ field: string; answer: string }>,
+    singleAnswer?: string,
   ): Promise<MissingInformationResponse> {
+    this.pruneExpiredSessions();
+
+    let session: IntakeSession;
     const cleanNote = additionalClinicalNote?.trim();
-    if (!patientId && !cleanNote) {
-      throw new BadRequestException('Provide clinicalNote or patientId to extract missing information.');
+
+    if (sessionId) {
+      const existing =
+        this.intakeSessions.get(sessionId) ||
+        (await this.postgresService.getIntakeSession?.<IntakeSession>(sessionId));
+      if (!existing) {
+        throw new NotFoundException(`Intake session '${sessionId}' not found or expired.`);
+      }
+      session = existing;
+      session.round += 1;
+      session.updatedAt = Date.now();
+      this.intakeSessions.set(session.id, session);
+    } else {
+      if (!patientId && !cleanNote) {
+        throw new BadRequestException('Provide clinicalNote, patientId, or an active sessionId.');
+      }
+      const newId = `sess-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      session = {
+        id: newId,
+        patientId,
+        baseNote: cleanNote || '',
+        answeredFields: {},
+        extraNotes: [],
+        lastAskedFields: [],
+        round: 1,
+        updatedAt: Date.now(),
+      };
+      this.intakeSessions.set(newId, session);
     }
 
-    this.logger.log(
-      `Starting fast missing-information analysis for ${patientId ? `patient: ${patientId}` : 'general clinical note'}`,
-    );
+    const activePatientId = patientId || session.patientId;
+    const patient = activePatientId ? await this.postgresService.getPatientById(activePatientId) : null;
 
-    const patient = patientId ? await this.postgresService.getPatientById(patientId) : null;
-    const rawNote =
-      cleanNote ||
-      `Patient presenting for clinical evaluation. Active chronic conditions: ${patient?.chronicConditions?.join(', ') || 'None'}. Known allergies: ${(patient?.allergies || []).join(', ') || 'None documented'}. Vitals: BP ${patient?.vitals?.bloodPressure || 'N/A'}, HR ${patient?.vitals?.heartRate || 'N/A'} bpm.`;
+    if (!session.baseNote && patient) {
+      session.baseNote = `Patient presenting for clinical evaluation. Active chronic conditions: ${patient?.chronicConditions?.join(', ') || 'None'}. Known allergies: ${(patient?.allergies || []).join(', ') || 'None documented'}. Vitals: BP ${patient?.vitals?.bloodPressure || 'N/A'}, HR ${patient?.vitals?.heartRate || 'N/A'} bpm.`;
+    }
 
+    this.mergeSessionAnswers(session, answers, singleAnswer, sessionId ? cleanNote : undefined);
+
+    const rawNote = this.composeSessionNote(session);
     const maskResult = this.phiMasker.maskPatientData(rawNote, patient);
+
+    const missingRule =
+      session.round === 1
+        ? `3. missingInformation: Dynamically identify 2 to 4 distinct clinically important absent details, red-flag symptoms, or unmeasured vitals specific to this patient's presentation, each as its own item with a specific clinical rationale ("reason") and direct follow-up "question" (e.g. if fever is mentioned without duration, ask "For how many days have you had fever?").`
+        : `3. missingInformation: Dynamically identify 0 to 2 remaining clinically important absent details or red-flag symptoms not yet covered, each with a specific clinical "reason" and "question". Return [] once sufficient clinical intake has been collected.`;
 
     const systemInstruction = `You are the EN NANBA Clinical Intelligence Core performing a fast clinical gap screening.
 Return ONLY a single valid JSON object adhering strictly to this schema:
@@ -246,22 +327,30 @@ Return ONLY a single valid JSON object adhering strictly to this schema:
   "patientSummary": string,
   "keyFindings": string[],
   "missingInformation": [
-    { "field": string, "importance": "HIGH"|"MEDIUM"|"LOW", "reason": string }
+    { "field": string, "importance": "HIGH"|"MEDIUM"|"LOW", "reason": string, "question": string }
   ]
 }
 Rules:
-1. patientSummary: 1 short sentence summarizing the patient presentation.
-2. keyFindings: REQUIRED non-empty array of 1 to 4 concise clinical facts explicitly mentioned in the note or vitals (e.g. "Cold and cough for 3 days", "Body temperature 99°F"). Never return an empty array when details exist, and never invent unstated age, gender, vitals, or labs.
-3. missingInformation: List 1 to 3 specific individual clinical parameters or red-flag symptoms (such as SpO2, hemoptysis, breathlessness, rash, or hydration status) that are absent from the note. Every reason MUST explain the clinical safety or diagnostic value; never output age/gender/duration when already stated, and never lump multiple parameters together. Omit bloodPressure for mild uncomplicated cold/cough cases without hemodynamic symptoms.
+1. patientSummary: 1 short sentence summarizing ONLY the exact facts in the note below.
+2. keyFindings: REQUIRED non-empty array of 1 to 4 short clinical facts copied strictly from the note/vitals below. NEVER copy example numbers or unmentioned values; never invent age, gender, duration, vitals, or labs.
+${missingRule} Do NOT re-ask anything already in the note, vitals, or ALREADY ANSWERED section. Do NOT ask for age/gender/duration if already stated, do NOT lump parameters into "vital signs", and only ask for bloodPressure if clinically relevant to cardiovascular/hemodynamic status.
 4. Keep every string concise. Do NOT include markdown backticks or commentary outside the JSON.`;
 
     const demographicsLine = patient
       ? `Age: ${patient.age ?? 'Not specified'}, Gender: ${patient.gender ?? 'Not specified'}, Existing Vitals: BP ${patient.vitals?.bloodPressure || 'N/A'}, HR ${patient.vitals?.heartRate || 'N/A'} bpm, SpO2 ${patient.vitals?.oxygenSaturation ?? 'N/A'}%`
       : `Demographics: Extract directly from the encounter note below.`;
 
-    const promptPayload = `${demographicsLine}\nSanitized Encounter Notes: ${maskResult.sanitizedText}`;
+    const answeredEntries = Object.values(session.answeredFields);
+    const answeredLine =
+      answeredEntries.length > 0
+        ? `\nALREADY COLLECTED / ANSWERED (DO NOT ASK AGAIN): ${answeredEntries
+            .map(({ label, value }) => `${this.formatAnswerLabel(label)}=${value}`)
+            .join(', ')}`
+        : '';
 
-    const rawAiOutput = await this.llmService.generateClinicalReasoning(promptPayload, systemInstruction, 350);
+    const promptPayload = `${demographicsLine}\nSanitized Encounter Notes: ${maskResult.sanitizedText}${answeredLine}`;
+
+    const rawAiOutput = await this.llmService.generateClinicalReasoning(promptPayload, systemInstruction, 500);
     const parsedJson = this.extractJsonFromAiOutput(rawAiOutput);
 
     const normalized = {
@@ -277,11 +366,96 @@ Rules:
     }
 
     const validated = validationResult.data;
+    const answeredSet = new Set(Object.keys(session.answeredFields));
+
+    const remainingMissing =
+      session.round >= LangChainOrchestratorService.MAX_LOOP_ROUNDS
+        ? []
+        : this.resolveMissingInformation(rawNote, patient, validated.missingInformation || [], answeredSet);
+
+    session.lastAskedFields = remainingMissing.map(m => m.field.toLowerCase());
+    await this.postgresService.saveIntakeSession?.(session);
+
     return {
+      sessionId: session.id,
+      round: session.round,
+      isComplete: remainingMissing.length === 0,
       patientSummary: validated.patientSummary,
       keyFindings: this.resolveKeyFindings(maskResult.sanitizedText, patient, validated.keyFindings || []),
-      missingInformation: this.resolveMissingInformation(rawNote, patient, validated.missingInformation || []),
+      missingInformation: remainingMissing,
+      compiledClinicalNote: maskResult.sanitizedText,
     };
+  }
+
+  private pruneExpiredSessions(): void {
+    const now = Date.now();
+    for (const [id, sess] of this.intakeSessions.entries()) {
+      if (now - sess.updatedAt > LangChainOrchestratorService.SESSION_TTL_MS) {
+        this.intakeSessions.delete(id);
+      }
+    }
+    if (this.intakeSessions.size > 500) {
+      const oldest = Array.from(this.intakeSessions.entries()).sort((a, b) => a[1].updatedAt - b[1].updatedAt);
+      for (const [id] of oldest.slice(0, this.intakeSessions.size - 500)) {
+        this.intakeSessions.delete(id);
+      }
+    }
+  }
+
+  private mergeSessionAnswers(
+    session: IntakeSession,
+    answers?: Record<string, string> | Array<{ field: string; answer: string }>,
+    singleAnswer?: string,
+    followUpNote?: string,
+  ): void {
+    const recordAnswer = (field: string, value: string) => {
+      const cleanField = field.trim();
+      const cleanVal = value.trim();
+      if (!cleanField || !cleanVal) return;
+      session.answeredFields[cleanField.toLowerCase()] = { label: cleanField, value: cleanVal };
+    };
+
+    if (Array.isArray(answers)) {
+      for (const entry of answers) {
+        if (entry?.field && entry?.answer != null) {
+          recordAnswer(String(entry.field), String(entry.answer));
+        }
+      }
+    } else if (answers && typeof answers === 'object') {
+      for (const [k, v] of Object.entries(answers)) {
+        if (v != null) {
+          recordAnswer(k, String(v));
+        }
+      }
+    }
+
+    const freeText = [singleAnswer, followUpNote].map(s => s?.trim()).filter(Boolean).join('; ');
+    if (freeText) {
+      session.extraNotes.push(freeText);
+      // If there was a single pending question and caller answered with plain text (e.g. "3 days" or "No"), mark it answered
+      if (
+        (!answers || (Array.isArray(answers) ? answers.length === 0 : Object.keys(answers).length === 0)) &&
+        session.lastAskedFields.length === 1
+      ) {
+        recordAnswer(session.lastAskedFields[0], freeText);
+      }
+    }
+  }
+
+  private formatAnswerLabel(label: string): string {
+    const lower = label.trim().toLowerCase();
+    if (lower === 'oxygensaturation' || lower === 'spo2') return 'SpO2';
+    if (lower === 'feverduration') return 'Fever duration';
+    if (lower === 'jointswelling') return 'Joint swelling';
+    if (lower === 'bloodpressure') return 'Blood pressure';
+    return label.replace(/([a-z])([A-Z])/g, '$1 $2').trim();
+  }
+
+  private composeSessionNote(session: IntakeSession): string {
+    const answerPairs = Object.values(session.answeredFields).map(
+      ({ label, value }) => `${this.formatAnswerLabel(label)}: ${value}`,
+    );
+    return [session.baseNote, ...answerPairs, ...session.extraNotes].filter(Boolean).join('. ');
   }
 
   private resolveKeyFindings(
@@ -289,8 +463,26 @@ Rules:
     patient: any,
     candidateFindings: string[],
   ): string[] {
-    const cleaned = candidateFindings.map(f => f.trim()).filter(Boolean);
-    if (cleaned.length > 0) {
+    const sourceContext = [
+      sanitizedNote,
+      patient?.age != null ? String(patient.age) : '',
+      patient?.vitals?.bloodPressure || '',
+      patient?.vitals?.heartRate != null ? String(patient.vitals.heartRate) : '',
+      patient?.vitals?.oxygenSaturation != null ? String(patient.vitals.oxygenSaturation) : '',
+      patient?.vitals?.bloodGlucose || '',
+    ]
+      .join(' ')
+      .toLowerCase();
+
+    const sourceNumbers = new Set(sourceContext.match(/\d+(?:\.\d+)?/g) || []);
+    const hasHallucinatedNumber = (finding: string): boolean => {
+      const nums = finding.match(/\d+(?:\.\d+)?/g) || [];
+      return nums.some(n => !sourceNumbers.has(n));
+    };
+
+    const nonEmpty = candidateFindings.map(f => f.trim()).filter(Boolean);
+    const cleaned = nonEmpty.filter(f => !hasHallucinatedNumber(f));
+    if (cleaned.length > 0 && cleaned.length === nonEmpty.length) {
       return cleaned;
     }
 
@@ -362,7 +554,8 @@ Rules:
           ? {
               field: m.trim(),
               importance: 'MEDIUM' as const,
-              reason: 'Clinical parameter not documented in encounter note',
+              reason: 'Clinical parameter needed for accurate assessment',
+              question: `Please provide details about ${this.formatAnswerLabel(m.trim()).toLowerCase()}.`,
             }
           : {
               field: String(m?.field || m?.name || m?.parameter || '').trim(),
@@ -370,6 +563,11 @@ Rules:
               reason: String(
                 m?.reason || m?.rationale || m?.description || 'Clinical parameter needed for complete assessment',
               ).trim(),
+              question: m?.question
+                ? String(m.question).trim()
+                : `Please provide details about ${this.formatAnswerLabel(
+                    String(m?.field || m?.name || m?.parameter || '').trim(),
+                  ).toLowerCase()}.`,
             },
       )
       .filter(m => m.field.length > 0);
@@ -379,6 +577,7 @@ Rules:
     rawNote: string,
     patient: any,
     candidateItems: MissingInformationItem[],
+    excludeFields?: Set<string>,
   ): MissingInformationItem[] {
     const lowerNote = rawNote.toLowerCase();
     const isExplicitlyAbsent = (vitalPattern: string): boolean => {
@@ -393,9 +592,9 @@ Rules:
       return before.test(lowerNote) || after.test(lowerNote);
     };
 
-    const hasTemperature =
+    const hasMeasuredTemperature =
       (!isExplicitlyAbsent('temp(?:erature)?') &&
-        /\b(temp|temperature|fever|afebrile|normothermic|febrile|pyrexia)\b/i.test(lowerNote)) ||
+        /\b(?:afebrile|normothermic|normal\s+(?:body\s+)?temp(?:erature)?)\b/i.test(lowerNote)) ||
       /(?:^|[\s,(])\d+(?:\.\d+)?\s*°\s*[fc]\b/i.test(lowerNote) ||
       /\b(?:9[4-9]|10[0-9])(?:\.\d+)?\s*°?\s*f\b/i.test(lowerNote) ||
       /\b(?:3[4-9]|4[0-3])(?:\.\d+)?\s*°?\s*c\b/i.test(lowerNote);
@@ -415,93 +614,59 @@ Rules:
       Boolean(patient?.gender) ||
       /\b(male|female|man|woman|boy|girl)\b/i.test(lowerNote);
     const hasDuration =
-      /\b(?:\d+|one|two|three|four|five|six|seven|several|few)\s+(?:day|days|week|weeks|month|months|hour|hours)\b/i.test(lowerNote);
+      /\b(?:\d+|one|two|three|four|five|six|seven|several|few)\s+(?:day|days|week|weeks|month|months|hour|hours)\b/i.test(lowerNote) ||
+      /\bsince\s+(?:this\s+)?(?:morning|afternoon|evening|yesterday|last\s+night|tonight|today|\d{4})\b/i.test(lowerNote);
+    const hasJointSwellingMention = /\b(?:joint\s*swelling|jointswelling|swelling|swollen|redness|erythema|warmth)\b/i.test(
+      lowerNote,
+    );
 
     const bpClinicallyIndicated =
       (patient?.chronicConditions?.length ?? 0) > 0 ||
       /\b(?:hypertens\w*|hypotens\w*|dizz\w*|vertigo|syncope|faint\w*|chest\s*pain|angina|palpitat\w*|shortness\s+of\s+breath|dyspnea|orthopnea|edema|cardiac|heart|stroke|diabet\w*|kidney|renal|sepsis|shock)\b/i.test(lowerNote);
 
     const isLazyReason = (reason: string): boolean =>
-      /^(?:not\s+(?:mentioned|stated|provided|documented|specified|available)(?:\s+in\s+(?:the\s+)?(?:clinical\s+)?note)?|missing|n\/a|unknown)\.?$/i.test(
+      /^(?:not\s+(?:explicitly\s+|clearly\s+|specifically\s+)?(?:mentioned|stated|provided|documented|specified|available)(?:\s+in\s+(?:the\s+)?(?:clinical\s+|encounter\s+)?notes?)?|missing|n\/a|unknown)\.?$/i.test(
         reason.trim(),
       );
 
+    const canonicalKey = (field: string): string => {
+      const f = (field || '').trim().toLowerCase();
+      if (/^(spo2|sp02|oxygensaturation|oxygen_saturation)$/.test(f)) return 'oxygensaturation';
+      if (/^(feverduration|fever_duration|duration)$/.test(f)) return 'feverduration';
+      return f;
+    };
+
     const shouldExcludeItem = (item: MissingInformationItem): boolean => {
       const f = (item.field || '').toLowerCase();
+      if (excludeFields?.has(f) || excludeFields?.has(canonicalKey(f))) return true;
       if (/^vital\s*signs\b/.test(f)) return true;
       if (/\bage\b/.test(f) && hasAge) return true;
       if (/\b(gender|sex)\b/.test(f) && hasGender) return true;
-      if (/\bduration\b/.test(f) && hasDuration) return true;
-      if (/temp|fever/.test(f) && hasTemperature) return true;
+      if (/duration/.test(f)) return hasDuration;
+      if (/temp|temperature/.test(f) && hasMeasuredTemperature) return true;
       if (/spo2|oxygen/.test(f) && hasSpO2) return true;
       if (/hemoptysis/.test(f) && hasHemoptysis) return true;
+      if (/swelling/.test(f) && hasJointSwellingMention) return true;
       if (/(bp|blood.?pressure|hemodynamic)/.test(f) && (hasBloodPressure || !bpClinicallyIndicated)) return true;
       if (isLazyReason(item.reason || '')) return true;
       return false;
     };
 
-    const dedupeMissing = (items: MissingInformationItem[]): MissingInformationItem[] => {
-      const seen = new Set<string>();
-      return items.filter(item => {
-        const key = (item.field || '').trim().toLowerCase();
+    const seen = new Set<string>();
+    return candidateItems
+      .filter(item => {
+        const key = canonicalKey(item.field);
         if (!key || seen.has(key) || shouldExcludeItem(item)) return false;
         seen.add(key);
         return true;
-      });
-    };
-
-    const filtered = dedupeMissing(candidateItems);
-    if (filtered.length > 0) {
-      return filtered;
-    }
-
-    const missing: MissingInformationItem[] = [];
-
-    if (/\b(cough|breath|dyspnea|wheez|sputum|chest)\b/i.test(lowerNote)) {
-      if (!hasSpO2) {
-        missing.push({ field: 'oxygenSaturation', importance: 'HIGH', reason: 'SpO2 is needed to assess respiratory compromise' });
-      }
-      if (!hasHemoptysis) {
-        missing.push({ field: 'hemoptysis', importance: 'HIGH', reason: 'Red-flag symptom needed to rule out severe pulmonary pathology' });
-      }
-      if (!hasTemperature) {
-        missing.push({ field: 'temperature', importance: 'MEDIUM', reason: 'Needed to evaluate infectious etiology' });
-      }
-    }
-
-    if (/\b(fever|febrile|pyrexia|chills|joint|arthralgia|body\s*pain)\b/i.test(lowerNote)) {
-      if (!hasTemperature) {
-        missing.push({ field: 'temperature', importance: 'HIGH', reason: 'Objective fever measurement is unavailable' });
-      }
-      if (!/\b(swelling|swollen|redness|erythema|warmth)\b/i.test(lowerNote)) {
-        missing.push({ field: 'jointSwelling', importance: 'MEDIUM', reason: 'Needed to characterize inflammatory joint involvement' });
-      }
-      if (!/\b(rash|petechiae|spots|skin)\b/i.test(lowerNote)) {
-        missing.push({ field: 'rash', importance: 'HIGH', reason: 'Skin rash or petechiae assessment is needed for infectious/rheumatic evaluation' });
-      }
-      if (!/\b(vomit|vomiting|nausea|hydration|oral intake)\b/i.test(lowerNote)) {
-        missing.push({ field: 'vomiting', importance: 'HIGH', reason: 'Important for hydration and warning sign assessment' });
-      }
-    }
-
-    if (/\b(urin|dysuria|epigastric|abdom|stomach|nausea|bloat)\b/i.test(lowerNote)) {
-      if (!/\b(vomit|hematemesis|blood in stool|melena)\b/i.test(lowerNote)) {
-        missing.push({ field: 'vomitingOrBleeding', importance: 'HIGH', reason: 'Warning signs needed to assess GI/urinary severity' });
-      }
-      if (!hasTemperature && !/\b(chills|flank)\b/i.test(lowerNote)) {
-        missing.push({ field: 'feverAndFlankPain', importance: 'HIGH', reason: 'Needed to rule out systemic or upper tract involvement' });
-      }
-    }
-
-    if (!hasBloodPressure && bpClinicallyIndicated) {
-      missing.push({
-        field: 'bloodPressure',
-        importance: 'HIGH',
-        reason: 'Blood pressure measurement is unavailable for hemodynamic assessment',
-      });
-    }
-
-    return dedupeMissing(missing).slice(0, 4);
+      })
+      .map(item => ({
+        ...item,
+        question:
+          item.question ||
+          `Please provide details about ${this.formatAnswerLabel(item.field).toLowerCase()}.`,
+      }))
+      .slice(0, 4);
   }
 
   /**
