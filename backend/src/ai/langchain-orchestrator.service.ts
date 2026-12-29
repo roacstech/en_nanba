@@ -156,8 +156,12 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
 
     const validatedResponse = validationResult.data;
 
-    // 6a. Filter out any hallucinated missingInformation items already documented in the case,
-    // and populate complaint-specific fallback gaps only when needed.
+    // 6a. Ensure keyFindings and missingInformation are populated and consistent with the case
+    validatedResponse.keyFindings = this.resolveKeyFindings(
+      maskResult.sanitizedText,
+      patient,
+      validatedResponse.keyFindings || [],
+    );
     validatedResponse.missingInformation = this.resolveMissingInformation(
       rawNote,
       patient,
@@ -246,9 +250,10 @@ Return ONLY a single valid JSON object adhering strictly to this schema:
   ]
 }
 Rules:
-1. Extract patientSummary and keyFindings strictly from the provided note/demographics without inventing unstated age, gender, vitals, or labs.
-2. Perform a complaint-specific gap analysis and list only missing parameters NOT already provided in the note or vitals (at most 3 items).
-3. Keep every string concise (1 short sentence). Do NOT include markdown backticks or commentary outside the JSON.`;
+1. patientSummary: 1 short sentence summarizing the patient presentation.
+2. keyFindings: REQUIRED non-empty array of 1 to 4 concise clinical facts explicitly mentioned in the note or vitals (e.g. "Cold and cough for 3 days", "Body temperature 99°F"). Never return an empty array when details exist, and never invent unstated age, gender, vitals, or labs.
+3. missingInformation: List 1 to 3 specific individual clinical parameters or red-flag symptoms NOT already documented in the note (do not lump multiple vitals into "vital signs" and give a brief clinical reason rather than "not mentioned"). Omit bloodPressure for mild uncomplicated cold/cough cases without hemodynamic symptoms.
+4. Keep every string concise. Do NOT include markdown backticks or commentary outside the JSON.`;
 
     const demographicsLine = patient
       ? `Age: ${patient.age ?? 'Not specified'}, Gender: ${patient.gender ?? 'Not specified'}, Existing Vitals: BP ${patient.vitals?.bloodPressure || 'N/A'}, HR ${patient.vitals?.heartRate || 'N/A'} bpm, SpO2 ${patient.vitals?.oxygenSaturation ?? 'N/A'}%`
@@ -274,9 +279,44 @@ Rules:
     const validated = validationResult.data;
     return {
       patientSummary: validated.patientSummary,
-      keyFindings: validated.keyFindings,
+      keyFindings: this.resolveKeyFindings(maskResult.sanitizedText, patient, validated.keyFindings || []),
       missingInformation: this.resolveMissingInformation(rawNote, patient, validated.missingInformation || []),
     };
+  }
+
+  private resolveKeyFindings(
+    sanitizedNote: string,
+    patient: any,
+    candidateFindings: string[],
+  ): string[] {
+    const cleaned = candidateFindings.map(f => f.trim()).filter(Boolean);
+    if (cleaned.length > 0) {
+      return cleaned;
+    }
+
+    const clauses = sanitizedNote
+      .split(/(?:[;\n]+|,(?!\s*(?:or|and)\b)|\.(?!\d))/i)
+      .map(part => part.trim())
+      .filter(part => part.length > 1 && !/^patient presenting for clinical evaluation$/i.test(part));
+
+    const extracted = clauses.map(clause => {
+      if (/^(?:9[4-9]|10[0-9]|3[4-9]|4[0-3])(?:\.\d+)?\s*°?\s*[fc]$/i.test(clause)) {
+        return `Body temperature: ${clause}`;
+      }
+      if (/^\d{2,3}\s*\/\s*\d{2,3}(?:\s*mmhg)?$/i.test(clause)) {
+        return `Blood pressure: ${clause}`;
+      }
+      return clause;
+    });
+
+    if (patient?.vitals?.bloodPressure && !extracted.some(e => /blood pressure|\bbp\b/i.test(e))) {
+      extracted.push(`Blood pressure: ${patient.vitals.bloodPressure}`);
+    }
+    if (patient?.vitals?.oxygenSaturation && !extracted.some(e => /spo2|oxygen/i.test(e))) {
+      extracted.push(`Oxygen saturation: ${patient.vitals.oxygenSaturation}%`);
+    }
+
+    return Array.from(new Set(extracted)).slice(0, 5);
   }
 
   private extractJsonFromAiOutput(rawAiOutput: string): any {
@@ -354,12 +394,17 @@ Rules:
       Boolean(patient?.vitals?.bloodPressure) ||
       /\b(bp|blood\s*pressure|\d{2,3}\s*\/\s*\d{2,3})\b/i.test(lowerNote);
 
-    const isAlreadyDocumented = (field: string): boolean => {
+    const bpClinicallyIndicated =
+      (patient?.chronicConditions?.length ?? 0) > 0 ||
+      /\b(?:hypertens\w*|hypotens\w*|dizz\w*|vertigo|syncope|faint\w*|chest\s*pain|angina|palpitat\w*|shortness\s+of\s+breath|dyspnea|orthopnea|edema|cardiac|heart|stroke|diabet\w*|kidney|renal|sepsis|shock)\b/i.test(lowerNote);
+
+    const shouldExcludeItem = (field: string): boolean => {
       const f = field.toLowerCase();
+      if (/^vital\s*signs\b/.test(f)) return true;
       if (/temp|fever/.test(f) && hasTemperature) return true;
       if (/spo2|oxygen/.test(f) && hasSpO2) return true;
       if (/hemoptysis/.test(f) && hasHemoptysis) return true;
-      if (/(bp|blood.?pressure|hemodynamic)/.test(f) && hasBloodPressure) return true;
+      if (/(bp|blood.?pressure|hemodynamic)/.test(f) && (hasBloodPressure || !bpClinicallyIndicated)) return true;
       return false;
     };
 
@@ -367,7 +412,7 @@ Rules:
       const seen = new Set<string>();
       return items.filter(item => {
         const key = (item.field || '').trim().toLowerCase();
-        if (!key || seen.has(key) || isAlreadyDocumented(key)) return false;
+        if (!key || seen.has(key) || shouldExcludeItem(key)) return false;
         seen.add(key);
         return true;
       });
@@ -411,10 +456,6 @@ Rules:
         missing.push({ field: 'feverAndFlankPain', importance: 'HIGH', reason: 'Needed to rule out systemic or upper tract involvement' });
       }
     }
-
-    const bpClinicallyIndicated =
-      (patient?.chronicConditions?.length ?? 0) > 0 ||
-      /\b(?:hypertens\w*|hypotens\w*|dizz\w*|vertigo|syncope|faint\w*|chest\s*pain|angina|palpitat\w*|shortness\s+of\s+breath|dyspnea|orthopnea|edema|cardiac|heart|stroke|diabet\w*|kidney|renal|sepsis|shock)\b/i.test(lowerNote);
 
     if (!hasBloodPressure && bpClinicallyIndicated) {
       missing.push({
