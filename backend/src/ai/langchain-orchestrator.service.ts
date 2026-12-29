@@ -1,4 +1,4 @@
-import { BadGatewayException, Injectable, Logger } from '@nestjs/common';
+import { BadGatewayException, BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { PhiMaskerService } from './phi-masker.service';
 import { LlmService } from '../llm/llm.service';
 import { QdrantService } from '../database/qdrant.service';
@@ -6,7 +6,13 @@ import { Neo4jService } from '../database/neo4j.service';
 import { PostgresService } from '../database/postgres.service';
 import { RadarService } from '../graph/radar.service';
 import { ExternalTerminologiesService } from '../normalization/external-terminologies.service';
-import { ClinicalReasoningResponseSchema, ClinicalReasoningResponse } from './schemas/clinical-reasoning.schema';
+import {
+  ClinicalReasoningResponseSchema,
+  ClinicalReasoningResponse,
+  MissingInformationResponseSchema,
+  MissingInformationResponse,
+  MissingInformationItem,
+} from './schemas/clinical-reasoning.schema';
 
 @Injectable()
 export class LangChainOrchestratorService {
@@ -139,20 +145,7 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
 
 
     // 6. Resilient JSON Extraction + Normalization + Strict Zod Validation Layer
-    let parsedJson: any;
-    try {
-      const stripped = rawAiOutput.replace(/^```json\s*/i, '').replace(/\s*```$/i, '').trim();
-      const firstBrace = stripped.indexOf('{');
-      const lastBrace = stripped.lastIndexOf('}');
-      const jsonCandidate = firstBrace !== -1 && lastBrace > firstBrace
-        ? stripped.slice(firstBrace, lastBrace + 1)
-        : stripped;
-      parsedJson = JSON.parse(jsonCandidate);
-    } catch (parseError: any) {
-      this.logger.error(`JSON parse failed from AI output: ${parseError.message}. Raw: ${rawAiOutput.slice(0, 300)}`);
-      throw new BadGatewayException(`AI generated non-JSON content: ${parseError.message}`);
-    }
-
+    const parsedJson = this.extractJsonFromAiOutput(rawAiOutput);
     const normalizedJson = this.normalizeAiReasoningPayload(parsedJson);
     const validationResult = ClinicalReasoningResponseSchema.safeParse(normalizedJson);
 
@@ -163,53 +156,13 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
 
     const validatedResponse = validationResult.data;
 
-    // 6a. Ensure missingInformation is populated with complaint-specific symptoms, associated symptoms & warning signs
-    if (!validatedResponse.missingInformation || validatedResponse.missingInformation.length === 0) {
-      const lowerNote = rawNote.toLowerCase();
-      const missing: Array<{ field: string; importance: 'HIGH' | 'MEDIUM' | 'LOW'; reason: string }> = [];
-
-      if (/\b(fever|febrile|pyrexia|chills|joint|arthralgia|body\s*pain)\b/i.test(lowerNote)) {
-        if (!/\b(temp|temperature|°f|°c|\d{2,3}(\.\d)?\s*(f|c))\b/i.test(lowerNote)) {
-          missing.push({ field: 'temperature', importance: 'HIGH', reason: 'Objective fever measurement is unavailable' });
-        }
-        if (!/\b(swelling|swollen|redness|erythema|warmth)\b/i.test(lowerNote)) {
-          missing.push({ field: 'jointSwelling', importance: 'MEDIUM', reason: 'Needed to characterize inflammatory joint involvement' });
-        }
-        if (!/\b(rash|petechiae|spots|skin)\b/i.test(lowerNote)) {
-          missing.push({ field: 'rash', importance: 'HIGH', reason: 'Skin rash or petechiae assessment is needed for infectious/rheumatic evaluation' });
-        }
-        if (!/\b(vomit|vomiting|nausea|hydration|oral intake)\b/i.test(lowerNote)) {
-          missing.push({ field: 'vomiting', importance: 'HIGH', reason: 'Important for hydration and warning sign assessment' });
-        }
-      } else if (/\b(cough|breath|dyspnea|wheez|sputum|chest)\b/i.test(lowerNote)) {
-        if (!/\b(spo2|oxygen|saturation)\b/i.test(lowerNote)) {
-          missing.push({ field: 'oxygenSaturation', importance: 'HIGH', reason: 'SpO2 is needed to assess respiratory compromise' });
-        }
-        if (!/\b(blood|hemoptysis)\b/i.test(lowerNote)) {
-          missing.push({ field: 'hemoptysis', importance: 'HIGH', reason: 'Red-flag symptom needed to rule out severe pulmonary pathology' });
-        }
-        if (!/\b(temp|temperature|fever)\b/i.test(lowerNote)) {
-          missing.push({ field: 'temperature', importance: 'MEDIUM', reason: 'Needed to evaluate infectious etiology' });
-        }
-      } else if (/\b(urin|dysuria|epigastric|abdom|stomach|nausea|bloat)\b/i.test(lowerNote)) {
-        if (!/\b(vomit|hematemesis|blood in stool|melena)\b/i.test(lowerNote)) {
-          missing.push({ field: 'vomitingOrBleeding', importance: 'HIGH', reason: 'Warning signs needed to assess GI/urinary severity' });
-        }
-        if (!/\b(fever|chills|flank)\b/i.test(lowerNote)) {
-          missing.push({ field: 'feverAndFlankPain', importance: 'HIGH', reason: 'Needed to rule out systemic or upper tract involvement' });
-        }
-      }
-
-      if (!patient?.vitals?.bloodPressure && !/\b(bp|blood pressure|\d{2,3}\/\d{2,3})\b/i.test(lowerNote)) {
-        missing.push({
-          field: 'bloodPressure',
-          importance: 'HIGH',
-          reason: 'Blood pressure measurement is unavailable for hemodynamic assessment',
-        });
-      }
-
-      validatedResponse.missingInformation = missing.slice(0, 4);
-    }
+    // 6a. Filter out any hallucinated missingInformation items already documented in the case,
+    // and populate complaint-specific fallback gaps only when needed.
+    validatedResponse.missingInformation = this.resolveMissingInformation(
+      rawNote,
+      patient,
+      validatedResponse.missingInformation || [],
+    );
 
     // 6b. Remove unsupported differentialDiagnoses (empty supportingEvidence) and ground icdCode against ICD-11
     if (Array.isArray(validatedResponse.differentialDiagnoses)) {
@@ -259,23 +212,227 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
   }
 
   /**
+   * Lightweight clinical gap endpoint returning only patientSummary, keyFindings, and missingInformation.
+   * Skips RAG, Neo4j graph, Radar, ICD-11 lookups, and ledger writes, and caps LLM output to ~350 tokens
+   * for significantly faster turnaround.
+   */
+  async executeMissingInformationAnalysis(
+    patientId?: string,
+    additionalClinicalNote?: string,
+  ): Promise<MissingInformationResponse> {
+    const cleanNote = additionalClinicalNote?.trim();
+    if (!patientId && !cleanNote) {
+      throw new BadRequestException('Provide clinicalNote or patientId to extract missing information.');
+    }
+
+    this.logger.log(
+      `Starting fast missing-information analysis for ${patientId ? `patient: ${patientId}` : 'general clinical note'}`,
+    );
+
+    const patient = patientId ? await this.postgresService.getPatientById(patientId) : null;
+    const rawNote =
+      cleanNote ||
+      `Patient presenting for clinical evaluation. Active chronic conditions: ${patient?.chronicConditions?.join(', ') || 'None'}. Known allergies: ${(patient?.allergies || []).join(', ') || 'None documented'}. Vitals: BP ${patient?.vitals?.bloodPressure || 'N/A'}, HR ${patient?.vitals?.heartRate || 'N/A'} bpm.`;
+
+    const maskResult = this.phiMasker.maskPatientData(rawNote, patient);
+
+    const systemInstruction = `You are the EN NANBA Clinical Intelligence Core performing a fast clinical gap screening.
+Return ONLY a single valid JSON object adhering strictly to this schema:
+{
+  "patientSummary": string,
+  "keyFindings": string[],
+  "missingInformation": [
+    { "field": string, "importance": "HIGH"|"MEDIUM"|"LOW", "reason": string }
+  ]
+}
+Rules:
+1. Extract patientSummary and keyFindings strictly from the provided note/demographics without inventing unstated age, gender, vitals, or labs.
+2. Perform a complaint-specific gap analysis and list only missing parameters NOT already provided in the note or vitals (at most 3 items).
+3. Keep every string concise (1 short sentence). Do NOT include markdown backticks or commentary outside the JSON.`;
+
+    const demographicsLine = patient
+      ? `Age: ${patient.age ?? 'Not specified'}, Gender: ${patient.gender ?? 'Not specified'}, Existing Vitals: BP ${patient.vitals?.bloodPressure || 'N/A'}, HR ${patient.vitals?.heartRate || 'N/A'} bpm, SpO2 ${patient.vitals?.oxygenSaturation ?? 'N/A'}%`
+      : `Demographics: Extract directly from the encounter note below.`;
+
+    const promptPayload = `${demographicsLine}\nSanitized Encounter Notes: ${maskResult.sanitizedText}`;
+
+    const rawAiOutput = await this.llmService.generateClinicalReasoning(promptPayload, systemInstruction, 350);
+    const parsedJson = this.extractJsonFromAiOutput(rawAiOutput);
+
+    const normalized = {
+      patientSummary: String(parsedJson?.patientSummary || 'Clinical evaluation completed.'),
+      keyFindings: this.toStringArray(parsedJson?.keyFindings),
+      missingInformation: this.normalizeMissingInformationArray(parsedJson?.missingInformation),
+    };
+
+    const validationResult = MissingInformationResponseSchema.safeParse(normalized);
+    if (!validationResult.success) {
+      this.logger.error(`MissingInformation Schema Validation Failed: ${JSON.stringify(validationResult.error.format())}`);
+      throw new BadGatewayException(`AI Output failed clinical safety validation schema.`);
+    }
+
+    const validated = validationResult.data;
+    return {
+      patientSummary: validated.patientSummary,
+      keyFindings: validated.keyFindings,
+      missingInformation: this.resolveMissingInformation(rawNote, patient, validated.missingInformation || []),
+    };
+  }
+
+  private extractJsonFromAiOutput(rawAiOutput: string): any {
+    try {
+      const stripped = rawAiOutput.replace(/^```json\s*/i, '').replace(/\s*```$/i, '').trim();
+      const firstBrace = stripped.indexOf('{');
+      const lastBrace = stripped.lastIndexOf('}');
+      const jsonCandidate =
+        firstBrace !== -1 && lastBrace > firstBrace ? stripped.slice(firstBrace, lastBrace + 1) : stripped;
+      return JSON.parse(jsonCandidate);
+    } catch (parseError: any) {
+      this.logger.error(`JSON parse failed from AI output: ${parseError.message}. Raw: ${rawAiOutput.slice(0, 300)}`);
+      throw new BadGatewayException(`AI generated non-JSON content: ${parseError.message}`);
+    }
+  }
+
+  private formatStringItem(v: any): string {
+    if (v == null) return '';
+    if (typeof v === 'object') {
+      return Object.values(v).map(x => String(x ?? '').trim()).filter(Boolean).join(' - ');
+    }
+    return String(v).trim();
+  }
+
+  private toStringArray(val: any): string[] {
+    if (typeof val === 'string') return val.trim() ? [val.trim()] : [];
+    if (!Array.isArray(val)) return [];
+    return val.map(v => this.formatStringItem(v)).filter(Boolean);
+  }
+
+  private normalizeMissingInformationArray(rawMissing: any): MissingInformationItem[] {
+    if (!Array.isArray(rawMissing)) return [];
+    const normalizeImportance = (val: any): 'HIGH' | 'MEDIUM' | 'LOW' => {
+      const upper = String(val || 'MEDIUM').toUpperCase();
+      if (upper === 'CRITICAL' || upper === 'HIGH') return 'HIGH';
+      if (upper === 'LOW') return 'LOW';
+      return 'MEDIUM';
+    };
+
+    return rawMissing
+      .map((m: any) =>
+        typeof m === 'string'
+          ? {
+              field: m.trim(),
+              importance: 'MEDIUM' as const,
+              reason: 'Clinical parameter not documented in encounter note',
+            }
+          : {
+              field: String(m?.field || m?.name || m?.parameter || '').trim(),
+              importance: normalizeImportance(m?.importance || m?.priority),
+              reason: String(
+                m?.reason || m?.rationale || m?.description || 'Clinical parameter needed for complete assessment',
+              ).trim(),
+            },
+      )
+      .filter(m => m.field.length > 0);
+  }
+
+  private resolveMissingInformation(
+    rawNote: string,
+    patient: any,
+    candidateItems: MissingInformationItem[],
+  ): MissingInformationItem[] {
+    const lowerNote = rawNote.toLowerCase();
+    const hasTemperature =
+      /\b(temp|temperature|fever|afebrile|normothermic|febrile|pyrexia)\b/i.test(lowerNote) ||
+      /(?:^|[\s,(])\d+(?:\.\d+)?\s*°\s*[fc]\b/i.test(lowerNote) ||
+      /\b(?:9[4-9]|10[0-9])(?:\.\d+)?\s*°?\s*f\b/i.test(lowerNote) ||
+      /\b(?:3[4-9]|4[0-3])(?:\.\d+)?\s*°?\s*c\b/i.test(lowerNote);
+    const hasSpO2 =
+      Boolean(patient?.vitals?.oxygenSaturation) ||
+      /\b(spo2|sp02|o2\s*sat|oxygen(?:\s*saturation)?|pulse\s*ox(?:imetry)?)\b/i.test(lowerNote);
+    const hasHemoptysis = /\b(blood|hemoptysis)\b/i.test(lowerNote);
+    const hasBloodPressure =
+      Boolean(patient?.vitals?.bloodPressure) ||
+      /\b(bp|blood\s*pressure|\d{2,3}\s*\/\s*\d{2,3})\b/i.test(lowerNote);
+
+    const isAlreadyDocumented = (field: string): boolean => {
+      const f = field.toLowerCase();
+      if (/temp|fever/.test(f) && hasTemperature) return true;
+      if (/spo2|oxygen/.test(f) && hasSpO2) return true;
+      if (/hemoptysis/.test(f) && hasHemoptysis) return true;
+      if (/(bp|blood.?pressure|hemodynamic)/.test(f) && hasBloodPressure) return true;
+      return false;
+    };
+
+    const dedupeMissing = (items: MissingInformationItem[]): MissingInformationItem[] => {
+      const seen = new Set<string>();
+      return items.filter(item => {
+        const key = (item.field || '').trim().toLowerCase();
+        if (!key || seen.has(key) || isAlreadyDocumented(key)) return false;
+        seen.add(key);
+        return true;
+      });
+    };
+
+    const filtered = dedupeMissing(candidateItems);
+    if (filtered.length > 0) {
+      return filtered;
+    }
+
+    const missing: MissingInformationItem[] = [];
+
+    if (/\b(fever|febrile|pyrexia|chills|joint|arthralgia|body\s*pain)\b/i.test(lowerNote)) {
+      if (!hasTemperature) {
+        missing.push({ field: 'temperature', importance: 'HIGH', reason: 'Objective fever measurement is unavailable' });
+      }
+      if (!/\b(swelling|swollen|redness|erythema|warmth)\b/i.test(lowerNote)) {
+        missing.push({ field: 'jointSwelling', importance: 'MEDIUM', reason: 'Needed to characterize inflammatory joint involvement' });
+      }
+      if (!/\b(rash|petechiae|spots|skin)\b/i.test(lowerNote)) {
+        missing.push({ field: 'rash', importance: 'HIGH', reason: 'Skin rash or petechiae assessment is needed for infectious/rheumatic evaluation' });
+      }
+      if (!/\b(vomit|vomiting|nausea|hydration|oral intake)\b/i.test(lowerNote)) {
+        missing.push({ field: 'vomiting', importance: 'HIGH', reason: 'Important for hydration and warning sign assessment' });
+      }
+    } else if (/\b(cough|breath|dyspnea|wheez|sputum|chest)\b/i.test(lowerNote)) {
+      if (!hasSpO2) {
+        missing.push({ field: 'oxygenSaturation', importance: 'HIGH', reason: 'SpO2 is needed to assess respiratory compromise' });
+      }
+      if (!hasHemoptysis) {
+        missing.push({ field: 'hemoptysis', importance: 'HIGH', reason: 'Red-flag symptom needed to rule out severe pulmonary pathology' });
+      }
+      if (!hasTemperature) {
+        missing.push({ field: 'temperature', importance: 'MEDIUM', reason: 'Needed to evaluate infectious etiology' });
+      }
+    } else if (/\b(urin|dysuria|epigastric|abdom|stomach|nausea|bloat)\b/i.test(lowerNote)) {
+      if (!/\b(vomit|hematemesis|blood in stool|melena)\b/i.test(lowerNote)) {
+        missing.push({ field: 'vomitingOrBleeding', importance: 'HIGH', reason: 'Warning signs needed to assess GI/urinary severity' });
+      }
+      if (!hasTemperature && !/\b(chills|flank)\b/i.test(lowerNote)) {
+        missing.push({ field: 'feverAndFlankPain', importance: 'HIGH', reason: 'Needed to rule out systemic or upper tract involvement' });
+      }
+    }
+
+    const bpClinicallyIndicated =
+      (patient?.chronicConditions?.length ?? 0) > 0 ||
+      /\b(?:hypertens\w*|hypotens\w*|dizz\w*|vertigo|syncope|faint\w*|chest\s*pain|angina|palpitat\w*|shortness\s+of\s+breath|dyspnea|orthopnea|edema|cardiac|heart|stroke|diabet\w*|kidney|renal|sepsis|shock)\b/i.test(lowerNote);
+
+    if (!hasBloodPressure && bpClinicallyIndicated) {
+      missing.push({
+        field: 'bloodPressure',
+        importance: 'HIGH',
+        reason: 'Blood pressure measurement is unavailable for hemodynamic assessment',
+      });
+    }
+
+    return dedupeMissing(missing).slice(0, 4);
+  }
+
+  /**
    * Normalizes minor 3B LLM formatting variations (case/synonyms/nulls/missing optional arrays)
    * before running strict Zod clinical schema validation.
    */
   private normalizeAiReasoningPayload(raw: any): any {
     const obj = raw && typeof raw === 'object' ? raw : {};
-    const formatItem = (v: any): string => {
-      if (v == null) return '';
-      if (typeof v === 'object') {
-        return Object.values(v).map(x => String(x ?? '').trim()).filter(Boolean).join(' - ');
-      }
-      return String(v).trim();
-    };
-    const toStringArray = (val: any): string[] => {
-      if (typeof val === 'string') return val.trim() ? [val.trim()] : [];
-      if (!Array.isArray(val)) return [];
-      return val.map(formatItem).filter(Boolean);
-    };
 
     const normalizeProb = (val: any): 'HIGH' | 'MODERATE' | 'LOW' => {
       const upper = String(val || 'MODERATE').toUpperCase();
@@ -302,17 +459,17 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
 
     return {
       patientSummary: String(obj.patientSummary || 'Clinical evaluation completed.'),
-      keyFindings: toStringArray(obj.keyFindings),
+      keyFindings: this.toStringArray(obj.keyFindings),
       differentialDiagnoses: Array.isArray(obj.differentialDiagnoses)
         ? obj.differentialDiagnoses.map((d: any) => ({
             conditionName: String(d?.conditionName || 'Unspecified condition'),
             icdCode: String(d?.icdCode || 'N/A'),
             probability: normalizeProb(d?.probability),
-            supportingEvidence: toStringArray(d?.supportingEvidence),
+            supportingEvidence: this.toStringArray(d?.supportingEvidence),
             refutingEvidence: d?.refutingEvidence == null
               ? []
               : Array.isArray(d.refutingEvidence)
-                ? toStringArray(d.refutingEvidence)
+                ? this.toStringArray(d.refutingEvidence)
                 : String(d.refutingEvidence),
           }))
         : [],
@@ -320,7 +477,7 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
         ? obj.contradictionsIdentified.map((c: any) => ({
             severity: normalizeSeverity(c?.severity),
             hazard: String(c?.hazard || 'Clinical safety alert'),
-            entitiesInvolved: toStringArray(c?.entitiesInvolved),
+            entitiesInvolved: this.toStringArray(c?.entitiesInvolved),
             recommendation: String(c?.recommendation || 'Review clinically'),
           }))
         : [],
@@ -335,11 +492,12 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
           )
         : [],
       recommendedPlan: {
-        immediateActions: toStringArray(obj.recommendedPlan?.immediateActions),
-        suggestedInvestigations: toStringArray(obj.recommendedPlan?.suggestedInvestigations),
-        alternativeTherapies: toStringArray(obj.recommendedPlan?.alternativeTherapies),
+        immediateActions: this.toStringArray(obj.recommendedPlan?.immediateActions),
+        suggestedInvestigations: this.toStringArray(obj.recommendedPlan?.suggestedInvestigations),
+        alternativeTherapies: this.toStringArray(obj.recommendedPlan?.alternativeTherapies),
       },
       safetyRiskLevel: normalizeRisk(obj.safetyRiskLevel),
+      missingInformation: this.normalizeMissingInformationArray(obj.missingInformation),
       validationTimestamp: obj.validationTimestamp
         ? String(obj.validationTimestamp)
         : new Date().toISOString(),

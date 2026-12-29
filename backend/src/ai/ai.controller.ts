@@ -2,7 +2,7 @@ import { Controller, Post, Body } from '@nestjs/common';
 import { ApiBody, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { LangChainOrchestratorService } from './langchain-orchestrator.service';
 import { PhiMaskerService } from './phi-masker.service';
-import { MaskPhiDto, RunReasoningDto, GeneralReasoningDto } from '../common/dto/clinical.dto';
+import { MaskPhiDto, RunReasoningDto, GeneralReasoningDto, MissingInformationDto } from '../common/dto/clinical.dto';
 
 @ApiTags('AI Orchestration & Reasoning (Gemini + LangChain)')
 @Controller(['api/ai', 'ai'])
@@ -23,6 +23,18 @@ export class AiController {
   @ApiBody({ type: GeneralReasoningDto })
   async runGeneralReasoning(@Body() dto?: GeneralReasoningDto) {
     return this.orchestrator.executeClinicalReasoning(undefined, dto?.clinicalNote || dto?.query || '');
+  }
+
+  @Post('missing-information')
+  @ApiOperation({
+    summary: 'Fast endpoint returning only patientSummary, keyFindings, and missingInformation',
+  })
+  @ApiBody({ type: MissingInformationDto })
+  async getMissingInformation(@Body() dto?: MissingInformationDto) {
+    return this.orchestrator.executeMissingInformationAnalysis(
+      dto?.patientId,
+      dto?.clinicalNote || dto?.query,
+    );
   }
 
   @Post('mask-phi')

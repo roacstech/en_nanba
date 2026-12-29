@@ -15,6 +15,18 @@ export const DifferentialDiagnosisSchema = z.object({
   refutingEvidence: z.union([z.string(), z.array(z.string())]).optional().describe('Findings contradicting this diagnosis'),
 });
 
+export const MissingInformationItemSchema = z.object({
+  field: z.string().describe('Missing clinical parameter or symptom'),
+  importance: z.enum(['HIGH', 'MEDIUM', 'LOW']).describe('Clinical priority of the missing information'),
+  reason: z.string().describe('Why this information is needed for accurate assessment'),
+});
+
+export const MissingInformationResponseSchema = z.object({
+  patientSummary: z.string().describe('Concise de-identified clinical synthesis of the patient case'),
+  keyFindings: z.array(z.string()).describe('Salient clinical symptoms, vitals, and findings'),
+  missingInformation: z.array(MissingInformationItemSchema).optional().default([]),
+});
+
 export const ClinicalReasoningResponseSchema = z.object({
   patientSummary: z.string().describe('Concise de-identified clinical synthesis of the patient case'),
   keyFindings: z.array(z.string()).describe('Salient clinical symptoms, vitals, and findings'),
@@ -30,12 +42,10 @@ export const ClinicalReasoningResponseSchema = z.object({
     alternativeTherapies: z.array(z.string()).describe('Safe alternative medications with RxNorm codes'),
   }),
   safetyRiskLevel: z.enum(['CRITICAL', 'HIGH', 'MODERATE', 'LOW']),
-  missingInformation: z.array(z.object({
-    field: z.string().describe('Missing clinical parameter or symptom'),
-    importance: z.enum(['HIGH', 'MEDIUM', 'LOW']).describe('Clinical priority of the missing information'),
-    reason: z.string().describe('Why this information is needed for accurate assessment'),
-  })).optional().default([]),
+  missingInformation: z.array(MissingInformationItemSchema).optional().default([]),
   validationTimestamp: z.string(),
 });
 
+export type MissingInformationItem = z.infer<typeof MissingInformationItemSchema>;
+export type MissingInformationResponse = z.infer<typeof MissingInformationResponseSchema>;
 export type ClinicalReasoningResponse = z.infer<typeof ClinicalReasoningResponseSchema>;

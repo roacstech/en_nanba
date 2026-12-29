@@ -85,10 +85,15 @@ export class LlmService implements OnModuleInit, OnModuleDestroy {
   }
 
   // 1. Generate Structured Clinical Reasoning (100% Real Dynamic AI)
-  async generateClinicalReasoning(prompt: string, systemInstruction: string): Promise<string> {
+  async generateClinicalReasoning(
+    prompt: string,
+    systemInstruction: string,
+    maxTokensOverride?: number,
+  ): Promise<string> {
     this.logger.log(`Calling in-house nanba-clinical model for live clinical reasoning...`);
     try {
-      const maxTokens = Number(this.configService.get<string>('LLM_MAX_TOKENS', '900')) || 900;
+      const maxTokens =
+        maxTokensOverride || Number(this.configService.get<string>('LLM_MAX_TOKENS', '900')) || 900;
       const response = await this.client.chat.completions.create({
         model: this.modelName,
         temperature: 0.1, // Strict factual adherence, zero guessing

@@ -138,6 +138,33 @@ export class GeneralReasoningDto {
   query?: string;
 }
 
+export class MissingInformationDto {
+  @ApiProperty({
+    description: 'Clinical note or symptom description to evaluate for missing clinical information',
+    example: '10-year-old female with cold and cough for 3 days, 99°F',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  clinicalNote?: string;
+
+  @ApiProperty({
+    description: 'Optional Patient ID to include stored profile demographics and vitals',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  patientId?: string;
+
+  @ApiProperty({
+    description: 'Alternative query field for clinical text',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  query?: string;
+}
+
 export class MaskPhiDto {
   @ApiProperty({
     description: 'Raw clinical note or narrative to de-identify before LLM processing',
