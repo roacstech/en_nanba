@@ -520,10 +520,10 @@ Instructions:
 - patientSummary: 1 concise sentence summarizing only the documented facts.
 - keyFindings: 1 to 4 concise positive facts strictly stated in the note (never include missing items or "no mention of...").
 - missingInformation: Generate 3 to 4 specific acute triage questions tailored strictly to this patient's symptoms to rule in/out dangerous causes:
-  1) Unmeasured objective vital signs needed to evaluate the active complaints (e.g. exact temperature reading when fever is unmeasured, or SpO2/BP when clinically relevant).
-  2) Specific red-flag warning symptoms for these complaints (such as neck stiffness/photophobia for fever with headache, dyspnea/hemoptysis for respiratory, rash/dehydration for fever).
-  3) Associated localizing symptoms that narrow the differential diagnosis.
-- Ask observable vitals, symptoms, severity, or red flags directly (e.g. "Does the patient have...", never "Is there any mention of..."), and avoid height/weight, allergies, routine meds, stated demographics/duration, or the cause/diagnosis.`
+  1) Unmeasured objective vital signs needed to evaluate the active complaints (e.g. body temperature, SpO2, heart rate, or blood pressure).
+  2) Specific red-flag warning symptoms for these complaints (such as neck stiffness/photophobia for fever with headache, dyspnea/hemoptysis for respiratory, tenderness/rebound/dehydration for abdominal pain or fever).
+  3) Pain severity, onset, or associated localizing symptoms that narrow the differential diagnosis.
+- Ask observable clinical vitals, symptoms, severity, or red flags directly (e.g. "Does the patient have...", never "Is there any mention of...").`
         : `You are an acute clinical triage physician reviewing a follow-up intake session.
 Return ONLY valid JSON:
 {
@@ -613,11 +613,14 @@ Instructions:
       (remainingMissing.length < 2 || !remainingMissing.some(m => m.importance === 'HIGH') || hasAdditionalFollowUp)
     ) {
       try {
+        const rejectedFromPass1 = (validated.missingInformation || [])
+          .map(m => m.field)
+          .filter(f => f && !remainingMissing.some(r => r.field.toLowerCase() === f.toLowerCase()));
         const dynamicFollowUp = await this.generateDynamicTriageQuestions(
           demographicsLine,
           maskResult.sanitizedText,
           `${answeredLine}${latestUpdateLine}`,
-          remainingMissing.map(m => m.field),
+          [...remainingMissing.map(m => m.field), ...rejectedFromPass1],
         );
         const filteredSecondary = filterSubQuestionsOfPending(remainingMissing, dynamicFollowUp);
         if (filteredSecondary.length > 0) {
@@ -656,11 +659,11 @@ Instructions:
     answeredLine: string,
     alreadyQueuedFields: string[],
   ): Promise<MissingInformationItem[]> {
-    const triageSystem = `You are an emergency/urgent care triage clinician. Based strictly on the symptoms in the note, generate 3 to 4 HIGH-priority dynamic clinical questions missing from the note:
-- Any unmeasured objective vital sign needed for these symptoms (such as numeric temperature reading when unmeasured, or SpO2/BP when clinically indicated).
-- Specific red-flag warning symptoms required to rule out dangerous conditions for these exact complaints.
-- Important associated localizing symptoms to narrow the differential.
-Focus ONLY on acute clinical observations (never ask allergies, height/weight, routine meds, already-stated duration/demographics, or the cause/diagnosis).
+    const triageSystem = `You are an emergency triage physician. Based strictly on the active symptoms in the note, generate 3 HIGH/MEDIUM-priority acute clinical triage questions NOT yet answered:
+1) Unmeasured vital signs (such as body temperature, SpO2, heart rate, or blood pressure).
+2) Acute red-flag warning symptoms to rule out dangerous conditions for this specific chief complaint.
+3) Symptom severity, character, or associated localizing clinical findings.
+Ask strictly about acute clinical vitals and physical symptoms (not demographics or administrative intake).
 Return ONLY valid JSON:
 {
   "missingInformation": [
@@ -1116,17 +1119,36 @@ Return ONLY valid JSON:
       return false;
     };
 
+    const hasFalsePositiveDeniedReason = (reason: string): boolean => {
+      const deniedTerms = Array.from(
+        lowerNote.matchAll(/\b(?:no|without|denies?|denied)\s+(?:any\s+)?([a-z]{4,20}(?:\s+[a-z]{3,15})?)\b/g),
+      ).map(m => m[1].trim());
+      if (deniedTerms.length === 0) return false;
+      const rLower = reason.toLowerCase();
+      return deniedTerms.some(term => {
+        if (/^(?:fever|pain|symptom|symptoms|sign|signs|history|other|known|chronic)$/.test(term)) return false;
+        const esc = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return (
+          new RegExp(`\\bwith\\s+${esc}\\b`, 'i').test(rLower) ||
+          new RegExp(`\\b(?:presenting|presents|has|having|reported)\\s+(?:with\\s+)?${esc}\\b`, 'i').test(rLower)
+        );
+      });
+    };
+
     const seen = new Set<string>();
     const seenQuestions = new Set<string>();
     return candidateItems
       .map(item => {
         const cleanField = stripFieldPrefix(item.field) || item.field;
+        const rawReason = item.reason || '';
+        const cleanReason =
+          isPurePlaceholderReason(rawReason) || hasFalsePositiveDeniedReason(rawReason)
+            ? `Needed to safely evaluate ${this.formatAnswerLabel(cleanField).toLowerCase()} for this presentation`
+            : rawReason;
         return {
           ...item,
           field: cleanField,
-          reason: isPurePlaceholderReason(item.reason || '')
-            ? `Needed to safely evaluate ${this.formatAnswerLabel(cleanField).toLowerCase()} for this presentation`
-            : item.reason,
+          reason: cleanReason,
           question:
             item.question ||
             `Please provide details about ${this.formatAnswerLabel(cleanField).toLowerCase()}.`,
