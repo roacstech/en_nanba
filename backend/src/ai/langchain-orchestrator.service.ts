@@ -40,7 +40,7 @@ export class LangChainOrchestratorService {
     private postgresService: PostgresService,
     private radarService: RadarService,
     private externalTerminologies: ExternalTerminologiesService,
-  ) {}
+  ) { }
 
   // Full Clinical Reasoning Pipeline: Context Fetch -> Graph Radar -> PHI Mask -> RAG -> Gemini -> Zod Validation
   async executeClinicalReasoning(
@@ -78,11 +78,11 @@ export class LangChainOrchestratorService {
     // Format past medical history and remissions (e.g. Cancer, Blood Cancer)
     const pastHistory = (patient?.pastDiseases && patient.pastDiseases.length > 0)
       ? patient.pastDiseases.map((p: any) => {
-          if (typeof p === 'string') return p;
-          return `${p.condition} (${p.year}: ${p.status || 'Past history'}${p.notes ? ` - ${p.notes}` : ''})`;
-        }).join('; ')
+        if (typeof p === 'string') return p;
+        return `${p.condition} (${p.year}: ${p.status || 'Past history'}${p.notes ? ` - ${p.notes}` : ''})`;
+      }).join('; ')
       : 'None documented';
-        // Clean and sanitize allergies (filters out dirty entries like null, None, or blanks)
+    // Clean and sanitize allergies (filters out dirty entries like null, None, or blanks)
     const cleanedAllergies = (patient?.allergies || [])
       .map((a: string) => a?.trim())
       .filter((a: string) => {
@@ -150,7 +150,7 @@ CRITICAL INSTRUCTION: You MUST return a single, valid, strictly formatted JSON o
 }
 Keep every string concise (1 short sentence), with at most 2 differentialDiagnoses, 2 missingInformation items, 2 evidenceCitations, and 2 items per recommendedPlan array.
 STRICT GROUNDING: Before generating any conditionName under differentialDiagnoses, perform a comprehensive, complaint-specific clinical gap analysis and populate missingInformation with the key missing history, exam, or vital parameters for that complaint. Base differentialDiagnoses and supportingEvidence ONLY on symptoms, vitals, and labs explicitly present in the case. Every differentialDiagnosis MUST have at least 1 supportingEvidence from the note—do NOT pad with unsupported diagnoses (e.g. Tuberculosis without cough/weight loss, or Diabetes/Angina without relevant findings).
-ORGAN-SPECIFIC PROBABILITY RULE: NEVER assign "HIGH" probability to an organ-specific diagnosis unless its defining localizing symptoms are explicitly documented in the encounter note. In particular, NEVER mark Upper Respiratory Tract Infection, Common Cold, Bronchitis, or Pneumonia as "HIGH" when cough, cold/rhinorrhea, nasal congestion, sore throat, and respiratory symptoms are absent (fever and headache alone without respiratory symptoms MUST NOT score URTI as "HIGH"). NEVER invent unmentioned lab values. NEVER flag equivalent age/demographic phrasing (e.g. "45 years old" vs "45-year-old male") as a contradiction.
+ORGAN-SPECIFIC PROBABILITY RULE: NEVER assign "HIGH" or "MODERATE" probability to an organ-specific diagnosis unless its defining localizing symptoms are explicitly documented in the encounter note. In particular, NEVER mark Upper Respiratory Tract Infection, Common Cold, Bronchitis, or Pneumonia as "HIGH" or "MODERATE" when cough, cold/rhinorrhea, nasal congestion, sore throat, sputum, and respiratory symptoms are absent (fever and headache alone without respiratory symptoms MUST NOT score URTI or Pneumonia as "HIGH" or "MODERATE"). NEVER invent unmentioned lab values. NEVER flag equivalent age/demographic phrasing (e.g. "45 years old" vs "45-year-old male") as a contradiction.
 Do NOT include any markdown backticks or commentary outside the JSON.`;
 
     const demographicsLine = patient
@@ -206,11 +206,11 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
     validatedResponse.missingInformation = intakeCompleted
       ? []
       : this.resolveMissingInformation(
-          rawNote,
-          patient,
-          validatedResponse.missingInformation || [],
-          answeredExcludeSet,
-        );
+        rawNote,
+        patient,
+        validatedResponse.missingInformation || [],
+        answeredExcludeSet,
+      );
     validatedResponse.validationTimestamp = new Date().toISOString();
 
     // 6b. Enforce clinical evidence grounding on differentialDiagnoses & contradictionsIdentified
@@ -258,7 +258,6 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
         const cond = (diag.conditionName || '').toLowerCase();
         if (
           !hasRespiratorySymptoms &&
-          diag.probability === 'HIGH' &&
           /\b(?:upper\s+respiratory|urti|common\s+cold|bronchitis|pneumonia|sinusitis|pharyngitis|tonsillitis|respiratory\s+tract\s+infection)\b/i.test(
             cond,
           )
@@ -376,13 +375,29 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
     const rawNote = this.composeSessionNote(session);
     const maskResult = this.phiMasker.maskPatientData(rawNote, patient);
 
-    const missingRule =
+    const systemInstruction =
       session.round === 1
-        ? `3. missingInformation: Dynamically identify 2 to 4 distinct clinically important absent details, unmeasured objective vitals (e.g. measured body temperature when fever lacks a numeric reading), associated localizing symptoms, and red flags specific to this presentation, each with a specific clinical rationale ("reason") and direct follow-up "question" (e.g. if fever is mentioned without duration, ask "For how many days have you had fever?").`
-        : `3. missingInformation: Carefully evaluate ALL symptoms now present (including any newly reported symptoms from this turn such as headache, rash, cough, etc.). If objective vitals (like measured body temperature when fever has no numeric reading), critical associated localizing symptoms (like respiratory/throat symptoms), or red-flag warning signs (such as neck stiffness, photophobia, confusion, vomiting, or bleeding when fever and headache co-occur) have NOT yet been asked or answered, dynamically ask 2 to 4 specific follow-up questions. ONLY return [] when objective vitals, key associated localizing symptoms, and critical red flags for the active complaints have all been asked or documented.`;
-
-    const systemInstruction = `You are the EN NANBA Clinical Intelligence Core performing a fast clinical gap screening.
-Return ONLY a single valid JSON object adhering strictly to this schema:
+        ? `You are an acute clinical triage physician screening a patient's initial note.
+Return ONLY valid JSON:
+{
+  "patientSummary": string,
+  "keyFindings": string[],
+  "missingInformation": [
+    { "field": string, "importance": "HIGH"|"MEDIUM"|"LOW", "reason": string, "question": string },
+    { "field": string, "importance": "HIGH"|"MEDIUM"|"LOW", "reason": string, "question": string },
+    { "field": string, "importance": "HIGH"|"MEDIUM"|"LOW", "reason": string, "question": string }
+  ]
+}
+Instructions:
+- patientSummary: 1 concise sentence summarizing only the documented facts.
+- keyFindings: 1 to 4 concise positive facts strictly stated in the note (never include missing items or "no mention of...").
+- missingInformation: Generate 3 to 4 specific acute triage questions tailored strictly to this patient's symptoms to rule in/out dangerous causes:
+  1) Missing objective vital sign measurements not yet given numerically (such as body temperature value if fever is reported without a number, or SpO2/BP if relevant to respiratory or cardiac symptoms).
+  2) Specific red-flag warning symptoms for these complaints (such as neck stiffness/photophobia for fever with headache, dyspnea/hemoptysis for respiratory, rash/dehydration for fever).
+  3) Associated localizing symptoms that narrow the differential diagnosis.
+- Ask observable vitals, symptoms, severity, or red flags directly (e.g. "Does the patient have...", never "Is there any mention of..."), and avoid height/weight, allergies, routine meds, stated demographics/duration, or the cause/diagnosis.`
+        : `You are an acute clinical triage physician reviewing a follow-up intake session.
+Return ONLY valid JSON:
 {
   "patientSummary": string,
   "keyFindings": string[],
@@ -390,11 +405,9 @@ Return ONLY a single valid JSON object adhering strictly to this schema:
     { "field": string, "importance": "HIGH"|"MEDIUM"|"LOW", "reason": string, "question": string }
   ]
 }
-Rules:
-1. patientSummary: 1 short sentence summarizing ONLY the exact facts in the note below.
-2. keyFindings: REQUIRED non-empty array of 1 to 4 short clinical facts copied strictly from the note/vitals below. NEVER copy example numbers or unmentioned values; never invent age, gender, duration, vitals, or labs.
-${missingRule} Do NOT re-ask anything already in the note, vitals, or ALREADY ANSWERED section. Do NOT ask for age/gender/duration if already stated, do NOT lump parameters into "vital signs", and only ask for bloodPressure if clinically relevant to cardiovascular/hemodynamic status.
-4. Keep every string concise. Do NOT include markdown backticks or commentary outside the JSON.`;
+Instructions:
+- patientSummary & keyFindings: Summarize only documented positive facts and answers from the note (never include missing items or "no mention of...").
+- missingInformation: Review ALL symptoms against the note and ALREADY COLLECTED answers. If any specific vital measurement, acute red-flag symptom, or associated symptom relevant to these complaints has not been covered yet, ask 2 to 3 specific follow-up questions with concrete clinical field names (never repeat ALREADY COLLECTED or items in the note). Return [] once clinically important vitals and red flags are covered.`;
 
     const demographicsLine = patient
       ? `Age: ${patient.age ?? 'Not specified'}, Gender: ${patient.gender ?? 'Not specified'}, Existing Vitals: BP ${patient.vitals?.bloodPressure || 'N/A'}, HR ${patient.vitals?.heartRate || 'N/A'} bpm, SpO2 ${patient.vitals?.oxygenSaturation ?? 'N/A'}%`
@@ -404,8 +417,8 @@ ${missingRule} Do NOT re-ask anything already in the note, vitals, or ALREADY AN
     const answeredLine =
       answeredEntries.length > 0
         ? `\nALREADY COLLECTED / ANSWERED (DO NOT ASK AGAIN): ${answeredEntries
-            .map(({ label, value }) => `${this.formatAnswerLabel(label)}=${value}`)
-            .join(', ')}`
+          .map(({ label, value }) => `${this.formatAnswerLabel(label)}=${value}`)
+          .join(', ')}`
         : '';
 
     const promptPayload = `${demographicsLine}\nSanitized Encounter Notes: ${maskResult.sanitizedText}${answeredLine}`;
@@ -416,7 +429,7 @@ ${missingRule} Do NOT re-ask anything already in the note, vitals, or ALREADY AN
     const normalized = {
       patientSummary: String(parsedJson?.patientSummary || 'Clinical evaluation completed.'),
       keyFindings: this.toStringArray(parsedJson?.keyFindings),
-      missingInformation: this.normalizeMissingInformationArray(parsedJson?.missingInformation),
+      missingInformation: this.normalizeMissingInformationArray(this.extractMissingArray(parsedJson)),
     };
 
     const validationResult = MissingInformationResponseSchema.safeParse(normalized);
@@ -428,10 +441,34 @@ ${missingRule} Do NOT re-ask anything already in the note, vitals, or ALREADY AN
     const validated = validationResult.data;
     const answeredSet = new Set(Object.keys(session.answeredFields));
 
-    const remainingMissing =
+    let remainingMissing =
       session.round >= LangChainOrchestratorService.MAX_LOOP_ROUNDS
         ? []
         : this.resolveMissingInformation(rawNote, patient, validated.missingInformation || [], answeredSet);
+
+    if (
+      session.round <= 2 &&
+      (remainingMissing.length < 2 || !remainingMissing.some(m => m.importance === 'HIGH'))
+    ) {
+      try {
+        const dynamicFollowUp = await this.generateDynamicTriageQuestions(
+          demographicsLine,
+          maskResult.sanitizedText,
+          answeredLine,
+          remainingMissing.map(m => m.field),
+        );
+        if (dynamicFollowUp.length > 0) {
+          remainingMissing = this.resolveMissingInformation(
+            rawNote,
+            patient,
+            [...remainingMissing, ...dynamicFollowUp],
+            answeredSet,
+          );
+        }
+      } catch (err: any) {
+        this.logger.warn(`Secondary dynamic triage pass skipped: ${err.message}`);
+      }
+    }
 
     session.lastAskedFields = remainingMissing.map(m => m.field.toLowerCase());
     await this.postgresService.saveIntakeSession?.(session);
@@ -445,6 +482,47 @@ ${missingRule} Do NOT re-ask anything already in the note, vitals, or ALREADY AN
       missingInformation: remainingMissing,
       compiledClinicalNote: maskResult.sanitizedText,
     };
+  }
+
+  private async generateDynamicTriageQuestions(
+    demographicsLine: string,
+    sanitizedNote: string,
+    answeredLine: string,
+    alreadyQueuedFields: string[],
+  ): Promise<MissingInformationItem[]> {
+    const triageSystem = `You are an emergency/urgent care triage clinician. Based strictly on the symptoms in the note, generate 3 to 4 HIGH-priority dynamic clinical questions missing from the note:
+- Any unmeasured objective vital sign needed for these symptoms (such as numeric temperature reading if fever lacks a measurement, or SpO2/BP if clinically indicated).
+- Specific red-flag warning symptoms required to rule out dangerous conditions for these exact complaints.
+- Important associated localizing symptoms to narrow the differential.
+Focus ONLY on acute clinical observations (never ask allergies, height/weight, routine meds, already-stated duration/demographics, or the cause/diagnosis).
+Return ONLY valid JSON:
+{
+  "missingInformation": [
+    { "field": string, "importance": "HIGH"|"MEDIUM", "reason": string, "question": string },
+    { "field": string, "importance": "HIGH"|"MEDIUM", "reason": string, "question": string },
+    { "field": string, "importance": "HIGH"|"MEDIUM", "reason": string, "question": string }
+  ]
+}`;
+
+    const queuedNote =
+      alreadyQueuedFields.length > 0 ? `\nALREADY QUEUED: ${alreadyQueuedFields.join(', ')}` : '';
+    const triagePrompt = `${demographicsLine}\nEncounter Notes: ${sanitizedNote}${answeredLine}${queuedNote}`;
+    const raw = await this.llmService.generateClinicalReasoning(triagePrompt, triageSystem, 450);
+    const parsed = this.extractJsonFromAiOutput(raw);
+    return this.normalizeMissingInformationArray(this.extractMissingArray(parsed));
+  }
+
+  private extractMissingArray(parsed: any): any[] {
+    if (Array.isArray(parsed)) return parsed;
+    if (!parsed || typeof parsed !== 'object') return [];
+    const candidate =
+      parsed.missingInformation ??
+      parsed.missing_information ??
+      parsed.questions ??
+      parsed.gaps ??
+      parsed.items ??
+      [];
+    return Array.isArray(candidate) ? candidate : [];
   }
 
   private pruneExpiredSessions(): void {
@@ -526,6 +604,8 @@ ${missingRule} Do NOT re-ask anything already in the note, vitals, or ALREADY AN
     if (lower === 'feverduration') return 'Fever duration';
     if (lower === 'jointswelling') return 'Joint swelling';
     if (lower === 'bloodpressure') return 'Blood pressure';
+    if (lower === 'neckstiffness') return 'Neck stiffness';
+    if (lower === 'associatedsymptoms') return 'Associated symptoms';
     return label.replace(/([a-z])([A-Z])/g, '$1 $2').trim();
   }
 
@@ -533,7 +613,10 @@ ${missingRule} Do NOT re-ask anything already in the note, vitals, or ALREADY AN
     const answerPairs = Object.values(session.answeredFields).map(
       ({ label, value }) => `${this.formatAnswerLabel(label)}: ${value}`,
     );
-    return [session.baseNote, ...answerPairs, ...session.extraNotes].filter(Boolean).join('. ');
+    return [session.baseNote, ...answerPairs, ...session.extraNotes]
+      .map(s => s?.replace(/\.+$/, '').trim())
+      .filter(Boolean)
+      .join('. ');
   }
 
   private resolveKeyFindings(
@@ -559,9 +642,27 @@ ${missingRule} Do NOT re-ask anything already in the note, vitals, or ALREADY AN
     };
 
     const nonEmpty = candidateFindings.map(f => f.trim()).filter(Boolean);
-    const cleaned = nonEmpty.filter(f => !hasHallucinatedNumber(f));
-    if (cleaned.length > 0 && cleaned.length === nonEmpty.length) {
-      return cleaned;
+    const isMetaGapPhrase = (f: string): boolean =>
+      /\b(?:without\s+(?:\w+\s+){0,2}specified|not\s+(?:specified|mentioned|provided|documented|recorded)|no\s+mention\s+(?:of\b)?|unavailable|missing|unknown)\b/i.test(
+        f,
+      );
+    const validFindings = nonEmpty.filter(f => !hasHallucinatedNumber(f) && !isMetaGapPhrase(f));
+    const dedupeFindings = (list: string[]): string[] =>
+      list.filter((item, idx) => {
+        const lower = item.toLowerCase();
+        return !list.some((other, otherIdx) => {
+          if (otherIdx === idx) return false;
+          const otherLower = other.toLowerCase();
+          if (otherLower === lower) return otherIdx < idx;
+          return otherLower.length > lower.length && otherLower.includes(lower);
+        });
+      });
+
+    if (validFindings.length > 0 && validFindings.length === nonEmpty.filter(f => !hasHallucinatedNumber(f)).length) {
+      return dedupeFindings(validFindings);
+    }
+    if (validFindings.length > 0 && nonEmpty.every(f => !hasHallucinatedNumber(f))) {
+      return dedupeFindings(validFindings);
     }
 
     const clauses = sanitizedNote
@@ -630,23 +731,23 @@ ${missingRule} Do NOT re-ask anything already in the note, vitals, or ALREADY AN
       .map((m: any) =>
         typeof m === 'string'
           ? {
-              field: m.trim(),
-              importance: 'MEDIUM' as const,
-              reason: 'Clinical parameter needed for accurate assessment',
-              question: `Please provide details about ${this.formatAnswerLabel(m.trim()).toLowerCase()}.`,
-            }
+            field: m.trim(),
+            importance: 'MEDIUM' as const,
+            reason: 'Clinical parameter needed for accurate assessment',
+            question: `Please provide details about ${this.formatAnswerLabel(m.trim()).toLowerCase()}.`,
+          }
           : {
-              field: String(m?.field || m?.name || m?.parameter || '').trim(),
-              importance: normalizeImportance(m?.importance || m?.priority),
-              reason: String(
-                m?.reason || m?.rationale || m?.description || 'Clinical parameter needed for complete assessment',
-              ).trim(),
-              question: m?.question
-                ? String(m.question).trim()
-                : `Please provide details about ${this.formatAnswerLabel(
-                    String(m?.field || m?.name || m?.parameter || '').trim(),
-                  ).toLowerCase()}.`,
-            },
+            field: String(m?.field || m?.name || m?.parameter || '').trim(),
+            importance: normalizeImportance(m?.importance || m?.priority),
+            reason: String(
+              m?.reason || m?.rationale || m?.description || 'Clinical parameter needed for complete assessment',
+            ).trim(),
+            question: m?.question
+              ? String(m.question).trim()
+              : `Please provide details about ${this.formatAnswerLabel(
+                String(m?.field || m?.name || m?.parameter || '').trim(),
+              ).toLowerCase()}.`,
+          },
       )
       .filter(m => m.field.length > 0);
   }
@@ -702,17 +803,41 @@ ${missingRule} Do NOT re-ask anything already in the note, vitals, or ALREADY AN
       (patient?.chronicConditions?.length ?? 0) > 0 ||
       /\b(?:hypertens\w*|hypotens\w*|dizz\w*|vertigo|syncope|faint\w*|chest\s*pain|angina|palpitat\w*|shortness\s+of\s+breath|dyspnea|orthopnea|edema|cardiac|heart|stroke|diabet\w*|kidney|renal|sepsis|shock)\b/i.test(lowerNote);
 
+    const isPurePlaceholderReason = (reason: string): boolean =>
+      /^(?:not\s+(?:explicitly\s+|clearly\s+|specifically\s+|fully\s+|completely\s+)?(?:mentioned|stated|provided|documented|specified|available)(?:\s+in\s+(?:the\s+)?(?:clinical\s+|encounter\s+)?notes?)?|missing|n\/a|unknown)\.?$/i.test(
+        reason.trim(),
+      );
+
     const isLazyReason = (reason: string): boolean =>
-      /^(?:not\s+(?:explicitly\s+|clearly\s+|specifically\s+)?(?:mentioned|stated|provided|documented|specified|available)(?:\s+in\s+(?:the\s+)?(?:clinical\s+|encounter\s+)?notes?)?|missing|n\/a|unknown)\.?$/i.test(
+      /^(?:[a-z\s/]{1,30}\s+)?(?:not\s+(?:explicitly\s+|clearly\s+|specifically\s+|fully\s+|completely\s+|yet\s+)?(?:mentioned|stated|provided|documented|specified|available|covered)(?:\s+in\s+(?:the\s+)?(?:clinical\s+|encounter\s+)?notes?)?|no\s+mention\s+of\b.*|not\s+enough\s+information.*|missing|n\/a|unknown)\.?$/i.test(
         reason.trim(),
       ) || /\bwas\s+mentioned\s+in\s+(?:the\s+)?(?:clinical\s+|encounter\s+)?notes?\b/i.test(reason.trim());
 
+    const isRoutineLowValueField = (fieldBase: string): boolean =>
+      /\b(?:medications?|allerg(?:y|ies)|family\s*history|previous\s*illness(?:es)?|past\s*medical\s*history|lab\s*results?|travel\s*history|social\s*history)\b/i.test(
+        fieldBase,
+      );
+
     const canonicalKey = (field: string): string => {
-      const f = (field || '').split(':')[0].trim().toLowerCase();
+      const f = (field || '')
+        .split(':')[0]
+        .trim()
+        .toLowerCase()
+        .replace(/\s+(?:findings?|results?|details?|status|value|level)$/g, '')
+        .trim();
       if (/^(spo2|sp02|oxygensaturation|oxygen_saturation)$/.test(f)) return 'oxygensaturation';
       if (/^(feverduration|fever_duration|duration)$/.test(f)) return 'feverduration';
+      if (/^(temperature|body\s*temperature|temp)$/.test(f)) return 'temperature';
+      if (/^(neckstiffness|neck\s*stiffness|stiff\s*neck)$/.test(f)) return 'neckstiffness';
+      if (/^(photophobia|light\s*sensitivity|sensitivity\s*to\s*light)$/.test(f)) return 'photophobia';
+      if (/^(associatedsymptoms|associated\s*symptoms|other\s*symptoms)$/.test(f)) return 'associatedsymptoms';
       return f;
     };
+
+    const hasTemperatureMention =
+      hasMeasuredTemperature ||
+      (!isExplicitlyAbsent('temp(?:erature)?') &&
+        /\b(temp|temperature|fever|febrile|pyrexia)\b/i.test(lowerNote));
 
     const shouldExcludeItem = (item: MissingInformationItem): boolean => {
       const f = (item.field || '').trim().toLowerCase();
@@ -735,32 +860,53 @@ ${missingRule} Do NOT re-ask anything already in the note, vitals, or ALREADY AN
       }
       if (fieldBase.length >= 4 && lowerNote.includes(`${fieldBase}:`)) return true;
       if (/^vital\s*signs\b/.test(f)) return true;
+      if (
+        /\b(?:cause|etiology|diagnosis)\b/i.test(fieldBase) ||
+        /\bwhat\s+is\s+the\s+(?:cause|etiology|diagnosis)\b/i.test(item.question || '')
+      ) {
+        return true;
+      }
+      if (/\b(?:height|weight|bmi)\b/.test(fieldBase) && !/\b(?:weight\s*(?:loss|gain)|bmi|obesity)\b/.test(lowerNote)) {
+        return true;
+      }
+      if (/\ballerg(?:y|ies)\b/.test(fieldBase) && !/\b(?:allerg|rash|hives|anaphylaxis|reaction)\b/.test(lowerNote)) {
+        return true;
+      }
       if (/\bage\b/.test(fieldBase) && hasAge) return true;
       if (/\b(gender|sex)\b/.test(fieldBase) && hasGender) return true;
-      if (/duration/.test(fieldBase)) return hasDuration;
+      if (/duration|\bonset\b/.test(fieldBase)) return hasDuration;
       if (/temp|temperature/.test(fieldBase) && hasMeasuredTemperature) return true;
       if (/spo2|oxygen/.test(fieldBase) && hasSpO2) return true;
       if (/hemoptysis/.test(fieldBase) && hasHemoptysis) return true;
       if (/swelling/.test(fieldBase) && hasJointSwellingMention) return true;
       if (/(bp|blood.?pressure|hemodynamic)/.test(fieldBase) && (hasBloodPressure || !bpClinicallyIndicated)) return true;
-      if (isLazyReason(item.reason || '')) return true;
+      if (
+        (isRoutineLowValueField(fieldBase) && item.importance === 'LOW') ||
+        (isLazyReason(item.reason || '') && (item.importance === 'LOW' || isRoutineLowValueField(fieldBase)))
+      ) {
+        return true;
+      }
+      if (/\(e\.g\./i.test(item.field || '')) return true;
       return false;
     };
 
     const seen = new Set<string>();
     return candidateItems
+      .map(item => ({
+        ...item,
+        reason: isPurePlaceholderReason(item.reason || '')
+          ? `Needed to safely evaluate ${this.formatAnswerLabel(item.field).toLowerCase()} for this presentation`
+          : item.reason,
+        question:
+          item.question ||
+          `Please provide details about ${this.formatAnswerLabel(item.field).toLowerCase()}.`,
+      }))
       .filter(item => {
         const key = canonicalKey(item.field);
         if (!key || seen.has(key) || shouldExcludeItem(item)) return false;
         seen.add(key);
         return true;
       })
-      .map(item => ({
-        ...item,
-        question:
-          item.question ||
-          `Please provide details about ${this.formatAnswerLabel(item.field).toLowerCase()}.`,
-      }))
       .slice(0, 4);
   }
 
@@ -799,34 +945,34 @@ ${missingRule} Do NOT re-ask anything already in the note, vitals, or ALREADY AN
       keyFindings: this.toStringArray(obj.keyFindings),
       differentialDiagnoses: Array.isArray(obj.differentialDiagnoses)
         ? obj.differentialDiagnoses.map((d: any) => ({
-            conditionName: String(d?.conditionName || 'Unspecified condition'),
-            icdCode: String(d?.icdCode || 'N/A'),
-            probability: normalizeProb(d?.probability),
-            supportingEvidence: this.toStringArray(d?.supportingEvidence),
-            refutingEvidence: d?.refutingEvidence == null
-              ? []
-              : Array.isArray(d.refutingEvidence)
-                ? this.toStringArray(d.refutingEvidence)
-                : String(d.refutingEvidence),
-          }))
+          conditionName: String(d?.conditionName || 'Unspecified condition'),
+          icdCode: String(d?.icdCode || 'N/A'),
+          probability: normalizeProb(d?.probability),
+          supportingEvidence: this.toStringArray(d?.supportingEvidence),
+          refutingEvidence: d?.refutingEvidence == null
+            ? []
+            : Array.isArray(d.refutingEvidence)
+              ? this.toStringArray(d.refutingEvidence)
+              : String(d.refutingEvidence),
+        }))
         : [],
       contradictionsIdentified: Array.isArray(obj.contradictionsIdentified)
         ? obj.contradictionsIdentified.map((c: any) => ({
-            severity: normalizeSeverity(c?.severity),
-            hazard: String(c?.hazard || 'Clinical safety alert'),
-            entitiesInvolved: this.toStringArray(c?.entitiesInvolved),
-            recommendation: String(c?.recommendation || 'Review clinically'),
-          }))
+          severity: normalizeSeverity(c?.severity),
+          hazard: String(c?.hazard || 'Clinical safety alert'),
+          entitiesInvolved: this.toStringArray(c?.entitiesInvolved),
+          recommendation: String(c?.recommendation || 'Review clinically'),
+        }))
         : [],
       evidenceCitations: Array.isArray(obj.evidenceCitations)
         ? obj.evidenceCitations.map((e: any) =>
-            typeof e === 'string'
-              ? { source: 'Clinical Guideline', excerpt: e }
-              : {
-                  source: String(e?.source || 'Clinical Guideline'),
-                  excerpt: String(e?.excerpt || ''),
-                },
-          )
+          typeof e === 'string'
+            ? { source: 'Clinical Guideline', excerpt: e }
+            : {
+              source: String(e?.source || 'Clinical Guideline'),
+              excerpt: String(e?.excerpt || ''),
+            },
+        )
         : [],
       recommendedPlan: {
         immediateActions: this.toStringArray(obj.recommendedPlan?.immediateActions),
