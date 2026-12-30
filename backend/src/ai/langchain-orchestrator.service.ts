@@ -241,6 +241,19 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
       if (supported.length > 0) {
         validatedResponse.differentialDiagnoses = supported;
       }
+      const appendRefuting = (diag: any, note: string, matchRe: RegExp) => {
+        if (Array.isArray(diag.refutingEvidence)) {
+          if (!diag.refutingEvidence.some((r: string) => matchRe.test(r))) {
+            diag.refutingEvidence.push(note);
+          }
+        } else if (!diag.refutingEvidence) {
+          diag.refutingEvidence = [note];
+        }
+      };
+
+      const noNeckStiffness = /\bneck\s*stiffness\s*:\s*no\b|\bno\s+neck\s*stiffness\b/i.test(lowerNoteForGrounding);
+      const noPhotophobia = /\bphotophobia\s*:\s*no\b|\bno\s+photophobia\b/i.test(lowerNoteForGrounding);
+
       for (const diag of validatedResponse.differentialDiagnoses) {
         const cond = (diag.conditionName || '').toLowerCase();
         if (
@@ -251,14 +264,20 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
           )
         ) {
           diag.probability = 'LOW';
-          const refutingNote = 'No respiratory or URI symptoms (cough, cold, nasal congestion, sore throat) reported';
-          if (Array.isArray(diag.refutingEvidence)) {
-            if (!diag.refutingEvidence.some(r => /respiratory|cough|throat|nasal/i.test(r))) {
-              diag.refutingEvidence.push(refutingNote);
-            }
-          } else if (!diag.refutingEvidence) {
-            diag.refutingEvidence = [refutingNote];
+          appendRefuting(
+            diag,
+            'No respiratory or URI symptoms (cough, cold, nasal congestion, sore throat) reported',
+            /respiratory|cough|throat|nasal/i,
+          );
+        }
+        if (/\bmeningitis\b/i.test(cond) && (noNeckStiffness || noPhotophobia)) {
+          if (noNeckStiffness && noPhotophobia) {
+            diag.probability = 'LOW';
           }
+          const denied = [noNeckStiffness ? 'neck stiffness' : '', noPhotophobia ? 'photophobia' : '']
+            .filter(Boolean)
+            .join(' and ');
+          appendRefuting(diag, `No ${denied} reported`, /neck\s*stiffness|photophobia/i);
         }
       }
       await Promise.all(
@@ -686,27 +705,44 @@ ${missingRule} Do NOT re-ask anything already in the note, vitals, or ALREADY AN
     const isLazyReason = (reason: string): boolean =>
       /^(?:not\s+(?:explicitly\s+|clearly\s+|specifically\s+)?(?:mentioned|stated|provided|documented|specified|available)(?:\s+in\s+(?:the\s+)?(?:clinical\s+|encounter\s+)?notes?)?|missing|n\/a|unknown)\.?$/i.test(
         reason.trim(),
-      );
+      ) || /\bwas\s+mentioned\s+in\s+(?:the\s+)?(?:clinical\s+|encounter\s+)?notes?\b/i.test(reason.trim());
 
     const canonicalKey = (field: string): string => {
-      const f = (field || '').trim().toLowerCase();
+      const f = (field || '').split(':')[0].trim().toLowerCase();
       if (/^(spo2|sp02|oxygensaturation|oxygen_saturation)$/.test(f)) return 'oxygensaturation';
       if (/^(feverduration|fever_duration|duration)$/.test(f)) return 'feverduration';
       return f;
     };
 
     const shouldExcludeItem = (item: MissingInformationItem): boolean => {
-      const f = (item.field || '').toLowerCase();
-      if (excludeFields?.has(f) || excludeFields?.has(canonicalKey(f))) return true;
+      const f = (item.field || '').trim().toLowerCase();
+      const fieldBase = f.split(':')[0].trim();
+      const canon = canonicalKey(fieldBase);
+      if (excludeFields) {
+        if (excludeFields.has(f) || excludeFields.has(fieldBase) || excludeFields.has(canon)) return true;
+        for (const ans of excludeFields) {
+          const cleanAns = ans.trim().toLowerCase();
+          if (
+            cleanAns &&
+            (f.startsWith(`${cleanAns}:`) ||
+              f.startsWith(`${cleanAns} `) ||
+              f.includes(cleanAns) ||
+              canonicalKey(cleanAns) === canon)
+          ) {
+            return true;
+          }
+        }
+      }
+      if (fieldBase.length >= 4 && lowerNote.includes(`${fieldBase}:`)) return true;
       if (/^vital\s*signs\b/.test(f)) return true;
-      if (/\bage\b/.test(f) && hasAge) return true;
-      if (/\b(gender|sex)\b/.test(f) && hasGender) return true;
-      if (/duration/.test(f)) return hasDuration;
-      if (/temp|temperature/.test(f) && hasMeasuredTemperature) return true;
-      if (/spo2|oxygen/.test(f) && hasSpO2) return true;
-      if (/hemoptysis/.test(f) && hasHemoptysis) return true;
-      if (/swelling/.test(f) && hasJointSwellingMention) return true;
-      if (/(bp|blood.?pressure|hemodynamic)/.test(f) && (hasBloodPressure || !bpClinicallyIndicated)) return true;
+      if (/\bage\b/.test(fieldBase) && hasAge) return true;
+      if (/\b(gender|sex)\b/.test(fieldBase) && hasGender) return true;
+      if (/duration/.test(fieldBase)) return hasDuration;
+      if (/temp|temperature/.test(fieldBase) && hasMeasuredTemperature) return true;
+      if (/spo2|oxygen/.test(fieldBase) && hasSpO2) return true;
+      if (/hemoptysis/.test(fieldBase) && hasHemoptysis) return true;
+      if (/swelling/.test(fieldBase) && hasJointSwellingMention) return true;
+      if (/(bp|blood.?pressure|hemodynamic)/.test(fieldBase) && (hasBloodPressure || !bpClinicallyIndicated)) return true;
       if (isLazyReason(item.reason || '')) return true;
       return false;
     };
