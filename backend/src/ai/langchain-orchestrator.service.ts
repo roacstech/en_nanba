@@ -149,7 +149,8 @@ CRITICAL INSTRUCTION: You MUST return a single, valid, strictly formatted JSON o
   "validationTimestamp": string
 }
 Keep every string concise (1 short sentence), with at most 2 differentialDiagnoses, 2 missingInformation items, 2 evidenceCitations, and 2 items per recommendedPlan array.
-STRICT GROUNDING: Before generating any conditionName under differentialDiagnoses, perform a comprehensive, complaint-specific clinical gap analysis and populate missingInformation with the key missing history, exam, or vital parameters for that complaint. Base differentialDiagnoses and supportingEvidence ONLY on symptoms, vitals, and labs explicitly present in the case. Every differentialDiagnosis MUST have at least 1 supportingEvidence from the note—do NOT pad with unsupported diagnoses (e.g. Tuberculosis without cough/weight loss, or Diabetes/Angina without relevant findings). NEVER invent unmentioned lab values. If age/gender is stated in the encounter note, do NOT flag unknown age/gender as a contradiction.
+STRICT GROUNDING: Before generating any conditionName under differentialDiagnoses, perform a comprehensive, complaint-specific clinical gap analysis and populate missingInformation with the key missing history, exam, or vital parameters for that complaint. Base differentialDiagnoses and supportingEvidence ONLY on symptoms, vitals, and labs explicitly present in the case. Every differentialDiagnosis MUST have at least 1 supportingEvidence from the note—do NOT pad with unsupported diagnoses (e.g. Tuberculosis without cough/weight loss, or Diabetes/Angina without relevant findings).
+ORGAN-SPECIFIC PROBABILITY RULE: NEVER assign "HIGH" probability to an organ-specific diagnosis unless its defining localizing symptoms are explicitly documented in the encounter note. In particular, NEVER mark Upper Respiratory Tract Infection, Common Cold, Bronchitis, or Pneumonia as "HIGH" when cough, cold/rhinorrhea, nasal congestion, sore throat, and respiratory symptoms are absent (fever and headache alone without respiratory symptoms MUST NOT score URTI as "HIGH"). NEVER invent unmentioned lab values. NEVER flag equivalent age/demographic phrasing (e.g. "45 years old" vs "45-year-old male") as a contradiction.
 Do NOT include any markdown backticks or commentary outside the JSON.`;
 
     const demographicsLine = patient
@@ -212,13 +213,53 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
         );
     validatedResponse.validationTimestamp = new Date().toISOString();
 
-    // 6b. Remove unsupported differentialDiagnoses (empty supportingEvidence) and ground icdCode against ICD-11
+    // 6b. Enforce clinical evidence grounding on differentialDiagnoses & contradictionsIdentified
+    const lowerNoteForGrounding = rawNote.toLowerCase();
+    const hasRespiratorySymptoms =
+      /\b(?:cough|cold|runny\s+nose|rhinorrhea|nasal|congestion|stuffy\s+nose|sore\s+throat|pharyng\w*|sneez\w*|sputum|phlegm|wheez\w*|dyspnea|shortness\s+of\s+breath|breathless\w*|sinus\w*)\b/i.test(
+        lowerNoteForGrounding,
+      );
+
+    if (Array.isArray(validatedResponse.contradictionsIdentified)) {
+      const noteAges = new Set(
+        Array.from(lowerNoteForGrounding.matchAll(/\b(\d{1,3})\s*(?:-|\s)?(?:year|yr)s?(?:\s*-?\s*old)?\b/g)).map(
+          m => m[1],
+        ),
+      );
+      if (patient?.age != null) noteAges.add(String(patient.age));
+      if (noteAges.size <= 1) {
+        validatedResponse.contradictionsIdentified = validatedResponse.contradictionsIdentified.filter(
+          c => !/\b(?:inconsistent|conflicting|unknown|missing)\b.*\bage\b|\bage\b.*\b(?:inconsistent|conflict|discrepancy)\b/i.test(c.hazard || ''),
+        );
+      }
+    }
+
     if (Array.isArray(validatedResponse.differentialDiagnoses)) {
       const supported = validatedResponse.differentialDiagnoses.filter(
         d => Array.isArray(d.supportingEvidence) && d.supportingEvidence.length > 0,
       );
       if (supported.length > 0) {
         validatedResponse.differentialDiagnoses = supported;
+      }
+      for (const diag of validatedResponse.differentialDiagnoses) {
+        const cond = (diag.conditionName || '').toLowerCase();
+        if (
+          !hasRespiratorySymptoms &&
+          diag.probability === 'HIGH' &&
+          /\b(?:upper\s+respiratory|urti|common\s+cold|bronchitis|pneumonia|sinusitis|pharyngitis|tonsillitis|respiratory\s+tract\s+infection)\b/i.test(
+            cond,
+          )
+        ) {
+          diag.probability = 'LOW';
+          const refutingNote = 'No respiratory or URI symptoms (cough, cold, nasal congestion, sore throat) reported';
+          if (Array.isArray(diag.refutingEvidence)) {
+            if (!diag.refutingEvidence.some(r => /respiratory|cough|throat|nasal/i.test(r))) {
+              diag.refutingEvidence.push(refutingNote);
+            }
+          } else if (!diag.refutingEvidence) {
+            diag.refutingEvidence = [refutingNote];
+          }
+        }
       }
       await Promise.all(
         validatedResponse.differentialDiagnoses.map(async (diag) => {
@@ -318,8 +359,8 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
 
     const missingRule =
       session.round === 1
-        ? `3. missingInformation: Dynamically identify 2 to 4 distinct clinically important absent details, red-flag symptoms, or unmeasured vitals specific to this patient's presentation, each as its own item with a specific clinical rationale ("reason") and direct follow-up "question" (e.g. if fever is mentioned without duration, ask "For how many days have you had fever?").`
-        : `3. missingInformation: Dynamically identify 0 to 2 remaining clinically important absent details or red-flag symptoms not yet covered, each with a specific clinical "reason" and "question". Return [] once sufficient clinical intake has been collected.`;
+        ? `3. missingInformation: Dynamically identify 2 to 4 distinct clinically important absent details, unmeasured objective vitals (e.g. measured body temperature when fever lacks a numeric reading), associated localizing symptoms, and red flags specific to this presentation, each with a specific clinical rationale ("reason") and direct follow-up "question" (e.g. if fever is mentioned without duration, ask "For how many days have you had fever?").`
+        : `3. missingInformation: Carefully evaluate ALL symptoms now present (including any newly reported symptoms from this turn such as headache, rash, cough, etc.). If objective vitals (like measured body temperature when fever has no numeric reading), critical associated localizing symptoms (like respiratory/throat symptoms), or red-flag warning signs (such as neck stiffness, photophobia, confusion, vomiting, or bleeding when fever and headache co-occur) have NOT yet been asked or answered, dynamically ask 2 to 4 specific follow-up questions. ONLY return [] when objective vitals, key associated localizing symptoms, and critical red flags for the active complaints have all been asked or documented.`;
 
     const systemInstruction = `You are the EN NANBA Clinical Intelligence Core performing a fast clinical gap screening.
 Return ONLY a single valid JSON object adhering strictly to this schema:
@@ -408,36 +449,54 @@ ${missingRule} Do NOT re-ask anything already in the note, vitals, or ALREADY AN
     singleAnswer?: string,
     followUpNote?: string,
   ): void {
-    const recordAnswer = (field: string, value: string) => {
+    let recordedStructuredAnswer = false;
+    const recordAnswer = (field: string, value: string, isExplicitField = false) => {
       const cleanField = field.trim();
       const cleanVal = value.trim();
       if (!cleanField || !cleanVal) return;
+      if (/^(clinicalnote|query|note|answer|answers)$/i.test(cleanField)) {
+        const lowerExisting = [session.baseNote, ...session.extraNotes].join(' ').toLowerCase();
+        if (!lowerExisting.includes(cleanVal.toLowerCase())) {
+          session.extraNotes.push(cleanVal);
+        }
+        return;
+      }
       session.answeredFields[cleanField.toLowerCase()] = { label: cleanField, value: cleanVal };
+      if (isExplicitField) recordedStructuredAnswer = true;
     };
 
     if (Array.isArray(answers)) {
       for (const entry of answers) {
         if (entry?.field && entry?.answer != null) {
-          recordAnswer(String(entry.field), String(entry.answer));
+          recordAnswer(String(entry.field), String(entry.answer), true);
         }
       }
     } else if (answers && typeof answers === 'object') {
       for (const [k, v] of Object.entries(answers)) {
         if (v != null) {
-          recordAnswer(k, String(v));
+          recordAnswer(k, String(v), true);
         }
       }
     }
 
-    const freeText = [singleAnswer, followUpNote].map(s => s?.trim()).filter(Boolean).join('; ');
-    if (freeText) {
-      session.extraNotes.push(freeText);
-      // If there was a single pending question and caller answered with plain text (e.g. "3 days" or "No"), mark it answered
-      if (
-        (!answers || (Array.isArray(answers) ? answers.length === 0 : Object.keys(answers).length === 0)) &&
-        session.lastAskedFields.length === 1
-      ) {
-        recordAnswer(session.lastAskedFields[0], freeText);
+    const trimmedSingle = singleAnswer?.trim();
+    const trimmedFollowUp = followUpNote?.trim();
+    const answerText = trimmedSingle || trimmedFollowUp;
+
+    if (answerText && !recordedStructuredAnswer && session.lastAskedFields.length === 1) {
+      recordAnswer(session.lastAskedFields[0], answerText);
+    } else {
+      const candidates = [trimmedFollowUp, trimmedSingle]
+        .filter((s): s is string => Boolean(s))
+        .sort((a, b) => b.length - a.length);
+
+      for (const c of candidates) {
+        const lowerC = c.toLowerCase();
+        const lowerExisting = [session.baseNote, ...session.extraNotes].join(' ').toLowerCase();
+        if (!lowerExisting.includes(lowerC)) {
+          session.extraNotes = session.extraNotes.filter(n => !lowerC.includes(n.toLowerCase()));
+          session.extraNotes.push(c);
+        }
       }
     }
   }
