@@ -150,6 +150,7 @@ CRITICAL INSTRUCTION: You MUST return a single, valid, strictly formatted JSON o
   "validationTimestamp": string
 }
 Keep every string concise (1 short sentence), with at most 2 differentialDiagnoses, 2 missingInformation items, 2 evidenceCitations, and 2 items per recommendedPlan array.
+CODING RULE: Always use official WHO ICD-11 MMS codes ONLY (e.g. MG26, 1D9Z, 1D2Z, 1A07, 8A84, CA07, CA00). NEVER use ICD-10 codes (such as R51.9, J20.9, R50-R77) or ICD-9 numeric codes (such as 078.9, 079.9).
 STRICT GROUNDING: Before generating any conditionName under differentialDiagnoses, perform a comprehensive, complaint-specific clinical gap analysis and populate missingInformation with the key missing history, exam, or vital parameters for that complaint. Base differentialDiagnoses and supportingEvidence ONLY on symptoms, vitals, and labs explicitly present in the case. Every differentialDiagnosis MUST have at least 1 supportingEvidence from the note—do NOT pad with unsupported diagnoses (e.g. Tuberculosis without cough/weight loss, or Diabetes/Angina without relevant findings).
 ORGAN-SPECIFIC DIAGNOSIS RULE: NEVER include an organ-specific diagnosis unless its defining localizing symptoms are explicitly documented in the encounter note. In particular, if cough, cold, runny nose, nasal congestion, sore throat, sputum, and shortness of breath are absent, DO NOT include Upper Respiratory Tract Infection, Common Cold, Sinusitis, Bronchitis, Pharyngitis, or Pneumonia anywhere in differentialDiagnoses, evidenceCitations, or suggestedInvestigations (not even as LOW). Focus differentialDiagnoses strictly on the documented symptoms (for example systemic febrile illnesses, viral syndrome, enteric/vector-borne fever, or headache syndromes when only fever and headache are documented). NEVER invent unmentioned lab values. NEVER flag equivalent age/demographic phrasing (e.g. "45 years old" vs "45-year-old male") as a contradiction.
 Do NOT include any markdown backticks or commentary outside the JSON.`;
@@ -382,12 +383,27 @@ Rules:
         validatedResponse.differentialDiagnoses.map(async (diag) => {
           if (diag.conditionName) {
             try {
-              const icdMatch = await this.externalTerminologies.verifyIcd11(diag.conditionName);
-              if (icdMatch?.matched && icdMatch.code) {
-                diag.icdCode = icdMatch.code;
+              const candidates = [
+                diag.conditionName,
+                ...diag.conditionName.split(/[\/,]/).map(s => s.trim()).filter(s => s.length >= 4),
+              ];
+              let matchedCode: string | null = null;
+              for (const cand of candidates) {
+                const icdMatch = await this.externalTerminologies.verifyIcd11(cand);
+                if (icdMatch?.matched && icdMatch.code && icdMatch.code !== 'UNMAPPED') {
+                  matchedCode = icdMatch.code;
+                  break;
+                }
+              }
+              if (matchedCode) {
+                diag.icdCode = matchedCode;
+              } else if (!this.externalTerminologies.isValidIcd11Code?.(diag.icdCode)) {
+                diag.icdCode = 'UNMAPPED';
               }
             } catch {
-              // Keep original code if lookup fails
+              if (!this.externalTerminologies.isValidIcd11Code?.(diag.icdCode)) {
+                diag.icdCode = 'UNMAPPED';
+              }
             }
           }
         }),
@@ -1016,6 +1032,10 @@ Return ONLY valid JSON:
         }
       }
       if (fieldBase.length >= 4 && lowerNote.includes(`${fieldBase}:`)) return true;
+      const documentedKeys = Array.from(lowerNote.matchAll(/(?:^|[.\n;])\s*([a-z][a-z\s]{2,30})\s*:/g)).map(m =>
+        m[1].trim(),
+      );
+      if (documentedKeys.some(k => fieldBase === k || fieldBase.startsWith(`${k} `))) return true;
       if (followUpExtraText && fieldBase.length >= 3) {
         const escField = fieldBase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const answeredInFollowUp =
