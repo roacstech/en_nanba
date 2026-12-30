@@ -21,6 +21,7 @@ interface IntakeSession {
   answeredFields: Record<string, { label: string; value: string }>;
   extraNotes: string[];
   lastAskedFields: string[];
+  lastAskedItems?: MissingInformationItem[];
   round: number;
   updatedAt: number;
 }
@@ -30,7 +31,7 @@ export class LangChainOrchestratorService {
   private readonly logger = new Logger(LangChainOrchestratorService.name);
   private readonly intakeSessions = new Map<string, IntakeSession>();
   private static readonly SESSION_TTL_MS = 24 * 60 * 60 * 1000;
-  private static readonly MAX_LOOP_ROUNDS = 4;
+  private static readonly MAX_LOOP_ROUNDS = 5;
 
   constructor(
     private phiMasker: PhiMaskerService,
@@ -150,7 +151,7 @@ CRITICAL INSTRUCTION: You MUST return a single, valid, strictly formatted JSON o
 }
 Keep every string concise (1 short sentence), with at most 2 differentialDiagnoses, 2 missingInformation items, 2 evidenceCitations, and 2 items per recommendedPlan array.
 STRICT GROUNDING: Before generating any conditionName under differentialDiagnoses, perform a comprehensive, complaint-specific clinical gap analysis and populate missingInformation with the key missing history, exam, or vital parameters for that complaint. Base differentialDiagnoses and supportingEvidence ONLY on symptoms, vitals, and labs explicitly present in the case. Every differentialDiagnosis MUST have at least 1 supportingEvidence from the note—do NOT pad with unsupported diagnoses (e.g. Tuberculosis without cough/weight loss, or Diabetes/Angina without relevant findings).
-ORGAN-SPECIFIC PROBABILITY RULE: NEVER assign "HIGH" or "MODERATE" probability to an organ-specific diagnosis unless its defining localizing symptoms are explicitly documented in the encounter note. In particular, NEVER mark Upper Respiratory Tract Infection, Common Cold, Bronchitis, or Pneumonia as "HIGH" or "MODERATE" when cough, cold/rhinorrhea, nasal congestion, sore throat, sputum, and respiratory symptoms are absent (fever and headache alone without respiratory symptoms MUST NOT score URTI or Pneumonia as "HIGH" or "MODERATE"). NEVER invent unmentioned lab values. NEVER flag equivalent age/demographic phrasing (e.g. "45 years old" vs "45-year-old male") as a contradiction.
+ORGAN-SPECIFIC DIAGNOSIS RULE: NEVER include an organ-specific diagnosis unless its defining localizing symptoms are explicitly documented in the encounter note. In particular, if cough, cold, runny nose, nasal congestion, sore throat, sputum, and shortness of breath are absent, DO NOT include Upper Respiratory Tract Infection, Common Cold, Sinusitis, Bronchitis, Pharyngitis, or Pneumonia anywhere in differentialDiagnoses, evidenceCitations, or suggestedInvestigations (not even as LOW). Focus differentialDiagnoses strictly on the documented symptoms (for example systemic febrile illnesses, viral syndrome, enteric/vector-borne fever, or headache syndromes when only fever and headache are documented). NEVER invent unmentioned lab values. NEVER flag equivalent age/demographic phrasing (e.g. "45 years old" vs "45-year-old male") as a contradiction.
 Do NOT include any markdown backticks or commentary outside the JSON.`;
 
     const demographicsLine = patient
@@ -215,9 +216,18 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
 
     // 6b. Enforce clinical evidence grounding on differentialDiagnoses & contradictionsIdentified
     const lowerNoteForGrounding = rawNote.toLowerCase();
+    const positiveNoteForResp = lowerNoteForGrounding
+      .replace(
+        /\b(?:dyspnea|shortness\s+of\s+breath|cough|cold|rhinorrhea|nasal\s+congestion|sore\s+throat|respiratory\s+symptoms?)\s*:\s*(?:no|none|negative|absent|denied)[^.;\n]*/gi,
+        ' ',
+      )
+      .replace(
+        /\b(?:no|without|denies?|denied|absent|negative\s+for)\s+(?:any\s+)?(?:cough|cold|runny\s+nose|rhinorrhea|nasal\s+congestion|stuffy\s+nose|sore\s+throat|sputum|phlegm|wheez\w*|dyspnea|shortness\s+of\s+breath|breathless\w*|respiratory\s+symptoms?|uri\s+symptoms?)\b/gi,
+        ' ',
+      );
     const hasRespiratorySymptoms =
       /\b(?:cough|cold|runny\s+nose|rhinorrhea|nasal|congestion|stuffy\s+nose|sore\s+throat|pharyng\w*|sneez\w*|sputum|phlegm|wheez\w*|dyspnea|shortness\s+of\s+breath|breathless\w*|sinus\w*)\b/i.test(
-        lowerNoteForGrounding,
+        positiveNoteForResp,
       );
 
     if (Array.isArray(validatedResponse.contradictionsIdentified)) {
@@ -253,23 +263,87 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
 
       const noNeckStiffness = /\bneck\s*stiffness\s*:\s*no\b|\bno\s+neck\s*stiffness\b/i.test(lowerNoteForGrounding);
       const noPhotophobia = /\bphotophobia\s*:\s*no\b|\bno\s+photophobia\b/i.test(lowerNoteForGrounding);
+      const isRespiratoryDiagRe =
+        /\b(?:upper\s+respiratory|urti|common\s+cold|nasopharyngitis|acute\s+rhinitis|bronchitis|pneumonia|sinusitis|pharyngitis|tonsillitis|respiratory\s+tract\s+infection)\b/i;
+      const hasTbSymptoms =
+        hasRespiratorySymptoms ||
+        /\b(?:weight\s+loss|night\s+sweats?|hemoptysis|tb\s+contact|tuberculosis)\b/i.test(positiveNoteForResp);
+      const isUngroundedResp = (cond: string): boolean =>
+        isRespiratoryDiagRe.test(cond) || (!hasTbSymptoms && /\btuberculosis\b/i.test(cond));
+
+      if (!hasRespiratorySymptoms) {
+        const beforeCount = validatedResponse.differentialDiagnoses.length;
+        validatedResponse.differentialDiagnoses = validatedResponse.differentialDiagnoses.filter(
+          d => !isUngroundedResp(d.conditionName || ''),
+        );
+        const strippedAnyResp = validatedResponse.differentialDiagnoses.length < beforeCount;
+
+        if (strippedAnyResp || validatedResponse.differentialDiagnoses.length === 0) {
+          validatedResponse.evidenceCitations = (validatedResponse.evidenceCitations || []).filter(
+            e => !isRespiratoryDiagRe.test(`${e.source} ${e.excerpt}`),
+          );
+          if (validatedResponse.recommendedPlan?.suggestedInvestigations) {
+            validatedResponse.recommendedPlan.suggestedInvestigations =
+              validatedResponse.recommendedPlan.suggestedInvestigations.filter(
+                inv => !/\b(?:sinusitis|upper\s+respiratory|urti|common\s+cold)\b/i.test(inv),
+              );
+          }
+
+          if (validatedResponse.differentialDiagnoses.length === 0) {
+            try {
+              const nonRespPrompt = `${demographicsLine}\nSanitized Encounter Notes: ${maskResult.sanitizedText}`;
+              const nonRespSystem = `You are a clinical diagnostician. This patient has NO respiratory, cold, cough, nasal, or sore throat symptoms.
+Return ONLY valid JSON:
+{
+  "differentialDiagnoses": [
+    { "conditionName": string, "icdCode": string, "probability": "HIGH"|"MODERATE"|"LOW", "supportingEvidence": string[], "refutingEvidence": string[] }
+  ],
+  "evidenceCitations": [
+    { "source": string, "excerpt": string }
+  ],
+  "suggestedInvestigations": string[]
+}
+Rules:
+- STRICTLY FORBIDDEN: Upper Respiratory Tract Infection, Common Cold, Sinusitis, Bronchitis, Pharyngitis, Tonsillitis, Pneumonia, or Tuberculosis unless localizing symptoms exist in the note.
+- Propose 1 to 2 evidence-grounded NON-respiratory differential diagnoses matching the exact documented symptoms (e.g. acute viral/febrile illness, dengue/enteric fever, migraine, meningitis if red flags exist).`;
+              const rawRetry = await this.llmService.generateClinicalReasoning(nonRespPrompt, nonRespSystem, 450);
+              const parsedRetry = this.extractJsonFromAiOutput(rawRetry);
+              const normalizedRetry = this.normalizeAiReasoningPayload({
+                differentialDiagnoses: parsedRetry?.differentialDiagnoses,
+                evidenceCitations: parsedRetry?.evidenceCitations,
+                recommendedPlan: {
+                  suggestedInvestigations: parsedRetry?.suggestedInvestigations,
+                },
+              });
+              const groundedRetry = (normalizedRetry.differentialDiagnoses || []).filter(
+                (d: any) =>
+                  d.conditionName &&
+                  Array.isArray(d.supportingEvidence) &&
+                  d.supportingEvidence.length > 0 &&
+                  !isUngroundedResp(d.conditionName),
+              );
+              if (groundedRetry.length > 0) {
+                validatedResponse.differentialDiagnoses = groundedRetry.slice(0, 2);
+              }
+              const retryCitations = (normalizedRetry.evidenceCitations || []).filter(
+                (e: any) => e.excerpt && !isRespiratoryDiagRe.test(`${e.source} ${e.excerpt}`),
+              );
+              if (retryCitations.length > 0) {
+                validatedResponse.evidenceCitations = retryCitations.slice(0, 2);
+              }
+              const retryInv = normalizedRetry.recommendedPlan?.suggestedInvestigations || [];
+              if (retryInv.length > 0 && validatedResponse.recommendedPlan) {
+                validatedResponse.recommendedPlan.suggestedInvestigations = retryInv.slice(0, 2);
+              }
+            } catch (err: any) {
+              this.logger.warn(`Non-respiratory grounding retry skipped: ${err.message}`);
+            }
+          }
+        }
+      }
 
       for (const diag of validatedResponse.differentialDiagnoses) {
-        const cond = (diag.conditionName || '').toLowerCase();
-        if (
-          !hasRespiratorySymptoms &&
-          /\b(?:upper\s+respiratory|urti|common\s+cold|bronchitis|pneumonia|sinusitis|pharyngitis|tonsillitis|respiratory\s+tract\s+infection)\b/i.test(
-            cond,
-          )
-        ) {
-          diag.probability = 'LOW';
-          appendRefuting(
-            diag,
-            'No respiratory or URI symptoms (cough, cold, nasal congestion, sore throat) reported',
-            /respiratory|cough|throat|nasal/i,
-          );
-        }
-        if (/\bmeningitis\b/i.test(cond) && (noNeckStiffness || noPhotophobia)) {
+        if (/\bmeningitis\b/i.test(diag.conditionName || '') && (noNeckStiffness || noPhotophobia)) {
           if (noNeckStiffness && noPhotophobia) {
             diag.probability = 'LOW';
           }
@@ -357,6 +431,7 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
         answeredFields: {},
         extraNotes: [],
         lastAskedFields: [],
+        lastAskedItems: [],
         round: 1,
         updatedAt: Date.now(),
       };
@@ -370,10 +445,22 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
       session.baseNote = `Patient presenting for clinical evaluation. Active chronic conditions: ${patient?.chronicConditions?.join(', ') || 'None'}. Known allergies: ${(patient?.allergies || []).join(', ') || 'None documented'}. Vitals: BP ${patient?.vitals?.bloodPressure || 'N/A'}, HR ${patient?.vitals?.heartRate || 'N/A'} bpm.`;
     }
 
-    this.mergeSessionAnswers(session, answers, singleAnswer, sessionId ? cleanNote : undefined);
+    const previousPendingItems = session.round > 1 ? session.lastAskedItems || [] : [];
+    const latestRoundUpdates = this.mergeSessionAnswers(
+      session,
+      answers,
+      singleAnswer,
+      sessionId ? cleanNote : undefined,
+    );
 
     const rawNote = this.composeSessionNote(session);
     const maskResult = this.phiMasker.maskPatientData(rawNote, patient);
+    const answeredSet = new Set(Object.keys(session.answeredFields));
+    const extraNotesText = session.extraNotes.join(' ');
+    const carriedForwardItems =
+      session.round >= LangChainOrchestratorService.MAX_LOOP_ROUNDS || previousPendingItems.length === 0
+        ? []
+        : this.resolveMissingInformation(rawNote, patient, previousPendingItems, answeredSet, extraNotesText, 6);
 
     const systemInstruction =
       session.round === 1
@@ -392,7 +479,7 @@ Instructions:
 - patientSummary: 1 concise sentence summarizing only the documented facts.
 - keyFindings: 1 to 4 concise positive facts strictly stated in the note (never include missing items or "no mention of...").
 - missingInformation: Generate 3 to 4 specific acute triage questions tailored strictly to this patient's symptoms to rule in/out dangerous causes:
-  1) Missing objective vital sign measurements not yet given numerically (such as body temperature value if fever is reported without a number, or SpO2/BP if relevant to respiratory or cardiac symptoms).
+  1) Unmeasured objective vital signs needed to evaluate the active complaints (e.g. exact temperature reading when fever is unmeasured, or SpO2/BP when clinically relevant).
   2) Specific red-flag warning symptoms for these complaints (such as neck stiffness/photophobia for fever with headache, dyspnea/hemoptysis for respiratory, rash/dehydration for fever).
   3) Associated localizing symptoms that narrow the differential diagnosis.
 - Ask observable vitals, symptoms, severity, or red flags directly (e.g. "Does the patient have...", never "Is there any mention of..."), and avoid height/weight, allergies, routine meds, stated demographics/duration, or the cause/diagnosis.`
@@ -407,7 +494,7 @@ Return ONLY valid JSON:
 }
 Instructions:
 - patientSummary & keyFindings: Summarize only documented positive facts and answers from the note (never include missing items or "no mention of...").
-- missingInformation: Review ALL symptoms against the note and ALREADY COLLECTED answers. If any specific vital measurement, acute red-flag symptom, or associated symptom relevant to these complaints has not been covered yet, ask 2 to 3 specific follow-up questions with concrete clinical field names (never repeat ALREADY COLLECTED or items in the note). Return [] once clinically important vitals and red flags are covered.`;
+- missingInformation: Review ALL symptoms and LATEST PATIENT ANSWERS THIS ROUND against ALREADY ANSWERED and ALREADY CARRIED FORWARD questions. Generate ONLY NEW additional clinical questions triggered by the patient's latest answers or newly reported symptoms (or additional acute vitals/red flags not already listed in ALREADY CARRIED FORWARD). Never repeat ALREADY ANSWERED or ALREADY CARRIED FORWARD items. Return [] if no additional new questions are needed.`;
 
     const demographicsLine = patient
       ? `Age: ${patient.age ?? 'Not specified'}, Gender: ${patient.gender ?? 'Not specified'}, Existing Vitals: BP ${patient.vitals?.bloodPressure || 'N/A'}, HR ${patient.vitals?.heartRate || 'N/A'} bpm, SpO2 ${patient.vitals?.oxygenSaturation ?? 'N/A'}%`
@@ -416,12 +503,20 @@ Instructions:
     const answeredEntries = Object.values(session.answeredFields);
     const answeredLine =
       answeredEntries.length > 0
-        ? `\nALREADY COLLECTED / ANSWERED (DO NOT ASK AGAIN): ${answeredEntries
+        ? `\nALREADY ANSWERED (DO NOT ASK AGAIN): ${answeredEntries
           .map(({ label, value }) => `${this.formatAnswerLabel(label)}=${value}`)
           .join(', ')}`
         : '';
+    const latestUpdateLine =
+      latestRoundUpdates.length > 0
+        ? `\nLATEST PATIENT ANSWERS THIS ROUND: ${latestRoundUpdates.join('; ')}`
+        : '';
+    const pendingLine =
+      carriedForwardItems.length > 0
+        ? `\nALREADY CARRIED FORWARD PENDING QUESTIONS (DO NOT REPEAT): ${carriedForwardItems.map(m => m.field).join(', ')}`
+        : '';
 
-    const promptPayload = `${demographicsLine}\nSanitized Encounter Notes: ${maskResult.sanitizedText}${answeredLine}`;
+    const promptPayload = `${demographicsLine}\nSanitized Encounter Notes: ${maskResult.sanitizedText}${answeredLine}${latestUpdateLine}${pendingLine}`;
 
     const rawAiOutput = await this.llmService.generateClinicalReasoning(promptPayload, systemInstruction, 500);
     const parsedJson = this.extractJsonFromAiOutput(rawAiOutput);
@@ -439,30 +534,59 @@ Instructions:
     }
 
     const validated = validationResult.data;
-    const answeredSet = new Set(Object.keys(session.answeredFields));
+
+    const filterSubQuestionsOfPending = (
+      existing: MissingInformationItem[],
+      incoming: MissingInformationItem[],
+    ): MissingInformationItem[] => {
+      const bases = existing
+        .map(m => (m.field || '').split(':')[0].trim().toLowerCase())
+        .filter(b => b.length >= 4);
+      return incoming.filter(item => {
+        const f = (item.field || '').split(':')[0].trim().toLowerCase();
+        return !bases.some(b => f === b || f.startsWith(`${b} `));
+      });
+    };
+
+    const filteredPrimaryNew = filterSubQuestionsOfPending(
+      carriedForwardItems,
+      validated.missingInformation || [],
+    );
 
     let remainingMissing =
       session.round >= LangChainOrchestratorService.MAX_LOOP_ROUNDS
         ? []
-        : this.resolveMissingInformation(rawNote, patient, validated.missingInformation || [], answeredSet);
+        : this.resolveMissingInformation(
+          rawNote,
+          patient,
+          [...carriedForwardItems, ...filteredPrimaryNew],
+          answeredSet,
+          extraNotesText,
+          6,
+        );
 
+    const hasAdditionalFollowUp =
+      session.round > 1 && latestRoundUpdates.length > 0 && filteredPrimaryNew.length === 0;
     if (
       session.round <= 2 &&
-      (remainingMissing.length < 2 || !remainingMissing.some(m => m.importance === 'HIGH'))
+      (remainingMissing.length < 2 || !remainingMissing.some(m => m.importance === 'HIGH') || hasAdditionalFollowUp)
     ) {
       try {
         const dynamicFollowUp = await this.generateDynamicTriageQuestions(
           demographicsLine,
           maskResult.sanitizedText,
-          answeredLine,
+          `${answeredLine}${latestUpdateLine}`,
           remainingMissing.map(m => m.field),
         );
-        if (dynamicFollowUp.length > 0) {
+        const filteredSecondary = filterSubQuestionsOfPending(remainingMissing, dynamicFollowUp);
+        if (filteredSecondary.length > 0) {
           remainingMissing = this.resolveMissingInformation(
             rawNote,
             patient,
-            [...remainingMissing, ...dynamicFollowUp],
+            [...remainingMissing, ...filteredSecondary],
             answeredSet,
+            extraNotesText,
+            6,
           );
         }
       } catch (err: any) {
@@ -470,6 +594,7 @@ Instructions:
       }
     }
 
+    session.lastAskedItems = remainingMissing;
     session.lastAskedFields = remainingMissing.map(m => m.field.toLowerCase());
     await this.postgresService.saveIntakeSession?.(session);
 
@@ -491,7 +616,7 @@ Instructions:
     alreadyQueuedFields: string[],
   ): Promise<MissingInformationItem[]> {
     const triageSystem = `You are an emergency/urgent care triage clinician. Based strictly on the symptoms in the note, generate 3 to 4 HIGH-priority dynamic clinical questions missing from the note:
-- Any unmeasured objective vital sign needed for these symptoms (such as numeric temperature reading if fever lacks a measurement, or SpO2/BP if clinically indicated).
+- Any unmeasured objective vital sign needed for these symptoms (such as numeric temperature reading when unmeasured, or SpO2/BP when clinically indicated).
 - Specific red-flag warning symptoms required to rule out dangerous conditions for these exact complaints.
 - Important associated localizing symptoms to narrow the differential.
 Focus ONLY on acute clinical observations (never ask allergies, height/weight, routine meds, already-stated duration/demographics, or the cause/diagnosis).
@@ -545,8 +670,9 @@ Return ONLY valid JSON:
     answers?: Record<string, string> | Array<{ field: string; answer: string }>,
     singleAnswer?: string,
     followUpNote?: string,
-  ): void {
+  ): string[] {
     let recordedStructuredAnswer = false;
+    const roundUpdates: string[] = [];
     const recordAnswer = (field: string, value: string, isExplicitField = false) => {
       const cleanField = field.trim();
       const cleanVal = value.trim();
@@ -555,10 +681,12 @@ Return ONLY valid JSON:
         const lowerExisting = [session.baseNote, ...session.extraNotes].join(' ').toLowerCase();
         if (!lowerExisting.includes(cleanVal.toLowerCase())) {
           session.extraNotes.push(cleanVal);
+          roundUpdates.push(cleanVal);
         }
         return;
       }
       session.answeredFields[cleanField.toLowerCase()] = { label: cleanField, value: cleanVal };
+      roundUpdates.push(`${this.formatAnswerLabel(cleanField)}: ${cleanVal}`);
       if (isExplicitField) recordedStructuredAnswer = true;
     };
 
@@ -593,9 +721,11 @@ Return ONLY valid JSON:
         if (!lowerExisting.includes(lowerC)) {
           session.extraNotes = session.extraNotes.filter(n => !lowerC.includes(n.toLowerCase()));
           session.extraNotes.push(c);
+          roundUpdates.push(c);
         }
       }
     }
+    return roundUpdates;
   }
 
   private formatAnswerLabel(label: string): string {
@@ -757,6 +887,8 @@ Return ONLY valid JSON:
     patient: any,
     candidateItems: MissingInformationItem[],
     excludeFields?: Set<string>,
+    followUpExtraText?: string,
+    maxItems = 4,
   ): MissingInformationItem[] {
     const lowerNote = rawNote.toLowerCase();
     const isExplicitlyAbsent = (vitalPattern: string): boolean => {
@@ -859,6 +991,15 @@ Return ONLY valid JSON:
         }
       }
       if (fieldBase.length >= 4 && lowerNote.includes(`${fieldBase}:`)) return true;
+      if (followUpExtraText && fieldBase.length >= 3) {
+        const escField = fieldBase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const answeredInFollowUp =
+          new RegExp(
+            `\\b(?:no|without|denies?|denied|absent|negative|yes|present|mild|moderate|severe)\\s+(?:any\\s+)?${escField}\\b`,
+            'i',
+          ).test(followUpExtraText) || new RegExp(`\\b${escField}\\s*(?::|is|was|=|-)\\s*\\w+`, 'i').test(followUpExtraText);
+        if (answeredInFollowUp) return true;
+      }
       if (/^vital\s*signs\b/.test(f)) return true;
       if (
         /\b(?:cause|etiology|diagnosis)\b/i.test(fieldBase) ||
@@ -907,7 +1048,7 @@ Return ONLY valid JSON:
         seen.add(key);
         return true;
       })
-      .slice(0, 4);
+      .slice(0, maxItems);
   }
 
   /**
