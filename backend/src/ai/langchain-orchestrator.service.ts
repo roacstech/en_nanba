@@ -612,6 +612,8 @@ Instructions:
       validated.missingInformation || [],
     );
 
+    const denialHintText = [extraNotesText, ...(validated.keyFindings || [])].filter(Boolean).join('. ');
+
     let remainingMissing =
       session.round >= LangChainOrchestratorService.MAX_LOOP_ROUNDS
         ? []
@@ -620,7 +622,7 @@ Instructions:
           patient,
           [...carriedForwardItems, ...filteredPrimaryNew],
           answeredSet,
-          extraNotesText,
+          denialHintText,
           6,
         );
 
@@ -647,7 +649,7 @@ Instructions:
             patient,
             [...remainingMissing, ...filteredSecondary],
             answeredSet,
-            extraNotesText,
+            denialHintText,
             6,
           );
         }
@@ -778,12 +780,18 @@ Return ONLY valid JSON:
         .sort((a, b) => b.length - a.length);
 
       for (const c of candidates) {
-        const lowerC = c.toLowerCase();
+        const baseTrimmed = session.baseNote.replace(/[.!?\s]+$/, '').trim().toLowerCase();
+        let cleaned = c;
+        if (baseTrimmed && cleaned.toLowerCase().startsWith(baseTrimmed)) {
+          cleaned = cleaned.slice(baseTrimmed.length).replace(/^[.,;:\s]+/, '').trim();
+        }
+        if (!cleaned) continue;
+        const lowerC = cleaned.toLowerCase();
         const lowerExisting = [session.baseNote, ...session.extraNotes].join(' ').toLowerCase();
         if (!lowerExisting.includes(lowerC)) {
           session.extraNotes = session.extraNotes.filter(n => !lowerC.includes(n.toLowerCase()));
-          session.extraNotes.push(c);
-          roundUpdates.push(c);
+          session.extraNotes.push(cleaned);
+          roundUpdates.push(cleaned);
         }
       }
     }
@@ -1007,12 +1015,12 @@ Return ONLY valid JSON:
       /\b(?:hypertens\w*|hypotens\w*|dizz\w*|vertigo|syncope|faint\w*|chest\s*pain|angina|palpitat\w*|shortness\s+of\s+breath|dyspnea|orthopnea|edema|cardiac|heart|stroke|diabet\w*|kidney|renal|sepsis|shock)\b/i.test(lowerNote);
 
     const isPurePlaceholderReason = (reason: string): boolean =>
-      /^(?:not\s+(?:explicitly\s+|clearly\s+|specifically\s+|fully\s+|completely\s+)?(?:mentioned|stated|provided|documented|specified|available|described)(?:\s+in\s+(?:the\s+)?(?:clinical\s+|encounter\s+)?notes?)?|no\s+mention(?:\s+of(?:\s+in\s+(?:the\s+)?notes?)?)?|missing|n\/a|unknown)\.?$/i.test(
+      /^(?:not\s+(?:explicitly\s+|clearly\s+|specifically\s+|fully\s+|completely\s+)?(?:mentioned|stated|provided|documented|specified|available|described)(?:\s+in\s+(?:the\s+)?(?:(?:clinical|encounter|previous|latest)\s+)*(?:notes?|patient\s+answers?|answers?))?|no\s+mention(?:\s+of(?:\s+in\s+(?:the\s+)?(?:previous\s+)?notes?)?)?|missing|n\/a|unknown)\.?$/i.test(
         reason.trim(),
       );
 
     const isLazyReason = (reason: string): boolean =>
-      /^(?:[a-z\s/]{1,30}\s+)?(?:not\s+(?:explicitly\s+|clearly\s+|specifically\s+|fully\s+|completely\s+|yet\s+)?(?:mentioned|stated|provided|documented|specified|available|covered|described)(?:\s+in\s+(?:the\s+)?(?:clinical\s+|encounter\s+)?notes?)?|no\s+mention(?:\s+of\b.*)?|not\s+enough\s+information.*|missing|n\/a|unknown)\.?$/i.test(
+      /^(?:[a-z\s/]{1,30}\s+)?(?:not\s+(?:explicitly\s+|clearly\s+|specifically\s+|fully\s+|completely\s+|yet\s+)?(?:mentioned|stated|provided|documented|specified|available|covered|described)(?:\s+in\s+(?:the\s+)?(?:(?:clinical|encounter|previous|latest)\s+)*(?:notes?|patient\s+answers?|answers?))?|no\s+mention(?:\s+of\b.*)?|not\s+enough\s+information.*|missing|n\/a|unknown)\.?$/i.test(
         reason.trim(),
       ) || /\bwas\s+mentioned\s+in\s+(?:the\s+)?(?:clinical\s+|encounter\s+)?notes?\b/i.test(reason.trim());
 
@@ -1030,22 +1038,43 @@ Return ONLY valid JSON:
         )
         .trim();
 
+    const normalizeSymptomStems = (text: string): string =>
+      (text || '')
+        .toLowerCase()
+        .replace(/\b(?:voimit\w*|vommit\w*|vomiting|vomited|vomit|emesis)\b/g, 'vomit')
+        .replace(/\bcough(?:ing|ed|s)?\b/g, 'cough')
+        .replace(/\bhead\s*aches?\b/g, 'headache')
+        .replace(/\bcolds?\b/g, 'cold')
+        .replace(/\bdiarrh(?:ea|oea)\b/g, 'diarrhea')
+        .replace(/\bnause(?:a|ous)\b/g, 'nausea')
+        .replace(/\bfevers?\b/g, 'fever');
+
+    const denialCorpus = normalizeSymptomStems(`${lowerNote}. ${followUpExtraText || ''}`);
+
     const isTermExplicitlyDeniedInNote = (term: string): boolean => {
-      const cleanT = term.trim().toLowerCase();
+      const cleanT = normalizeSymptomStems(term).trim();
       if (cleanT.length < 3) return false;
       const esc = cleanT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       return (
         new RegExp(
           `\\b(?:no|without|denies?|denied|absent|negative\\s+for|no\\s+history\\s+of)\\s+(?:any\\s+)?(?:or\\s+)?${esc}\\b`,
           'i',
-        ).test(lowerNote) ||
+        ).test(denialCorpus) ||
         new RegExp(
           `\\b(?:no|without|denies?|denied)\\s+[a-z\\s,]{1,25}\\b(?:and|or)\\s+(?:no\\s+)?${esc}\\b`,
           'i',
-        ).test(lowerNote) ||
-        new RegExp(`\\b${esc}\\s*:\\s*(?:no|none|absent|negative)\\b`, 'i').test(lowerNote)
+        ).test(denialCorpus) ||
+        new RegExp(`\\b${esc}\\s*:\\s*(?:no|none|absent|negative)\\b`, 'i').test(denialCorpus)
       );
     };
+
+    const deniedRootsInCorpus = Array.from(
+      new Set(
+        Array.from(
+          denialCorpus.matchAll(/\b(?:no|without|denies?|denied)\s+(?:any\s+)?([a-z]{4,20})\b/g),
+        ).map(m => normalizeSymptomStems(m[1])),
+      ),
+    ).filter(w => !/^(?:history|symptoms?|signs?|other|known|chronic)$/.test(w));
 
     const canonicalKey = (field: string): string => {
       const f = stripFieldPrefix(field)
@@ -1116,11 +1145,19 @@ Return ONLY valid JSON:
         return true;
       }
       if (
-        /\brespiratory\s*symptoms?\b/i.test(fieldBase) &&
-        (isTermExplicitlyDeniedInNote('cough') || isTermExplicitlyDeniedInNote('cold')) &&
-        /\b(?:cough|cold)\b/i.test(item.question || '')
+        /\b(?:associated|other|additional|general|systemic|gi|gastrointestinal|respiratory|neurological)\s*symptoms?\b/i.test(
+          fieldBase,
+        ) &&
+        deniedRootsInCorpus.length > 0
       ) {
-        return true;
+        const normalizedQuestion = normalizeSymptomStems(item.question || '');
+        if (
+          deniedRootsInCorpus.some(root =>
+            new RegExp(`\\b${root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(normalizedQuestion),
+          )
+        ) {
+          return true;
+        }
       }
       if (followUpExtraText && fieldBase.length >= 3) {
         const escField = fieldBase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
