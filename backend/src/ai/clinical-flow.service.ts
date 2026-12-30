@@ -43,7 +43,11 @@ export class ClinicalFlowService {
     const rawText =
       payload.rawText?.trim() ||
       (patient
-        ? `Patient ${patient.fullName} (${patient.id}): Vitals BP ${patient.vitals?.bloodPressure || '120/80 mmHg'}, HR ${patient.vitals?.heartRate || 72} bpm, Blood Glucose ${patient.vitals?.bloodGlucose || '95 mg/dL'}. Chronic conditions: ${patient.chronicConditions?.join(', ') || 'None'}. Current medications: ${patient.currentMedications?.join(', ') || 'None'}. Allergies: ${patient.allergies?.filter(a => a && !a.toLowerCase().startsWith('null') && !a.toLowerCase().startsWith('none')).join(', ') || 'None'}.`
+        ? `Patient ${patient.fullName} (${patient.id}): Vitals ${[
+            patient.vitals?.bloodPressure ? `BP ${patient.vitals.bloodPressure}` : '',
+            patient.vitals?.heartRate !== undefined ? `HR ${patient.vitals.heartRate} bpm` : '',
+            patient.vitals?.bloodGlucose ? `Blood Glucose ${patient.vitals.bloodGlucose}` : '',
+          ].filter(Boolean).join(', ') || 'Not recorded'}. Chronic conditions: ${patient.chronicConditions?.join(', ') || 'None'}. Current medications: ${patient.currentMedications?.join(', ') || 'None'}. Allergies: ${patient.allergies?.filter(a => a && !a.toLowerCase().startsWith('null') && !a.toLowerCase().startsWith('none')).join(', ') || 'None'}.`
         : 'Patient presents for routine clinical examination.');
 
     const patientName =
@@ -370,7 +374,7 @@ export class ClinicalFlowService {
             },
             {
               condition: `${step2.disease} with secondary infection risk`,
-              code: step3.icd11?.officialCode || '5A11',
+              code: step3.icd11?.officialCode || 'UNMAPPED',
               probability: 'HIGH (92%)',
             },
           ]
@@ -576,7 +580,7 @@ Do NOT include markdown formatting or extra text.`;
               coding: [
                 {
                   system: 'http://hl7.org/fhir/sid/icd-11',
-                  code: standards.icd11?.officialCode || '5A11',
+                  code: standards.icd11?.officialCode || 'UNMAPPED',
                   display: standards.icd11?.officialDisplay || 'Type 2 diabetes mellitus',
                 },
               ],
@@ -728,7 +732,7 @@ Do NOT include markdown formatting or extra text.`;
       await this.neo4jService.createNode({
         id: diagId,
         label: 'Diagnosis',
-        properties: { id: diagId, name: buckets.disease, icdCode: standards.icd11?.officialCode || '5A11', system: 'ICD-11' },
+        properties: { id: diagId, name: buckets.disease, icdCode: standards.icd11?.officialCode || 'UNMAPPED', system: 'ICD-11' },
       });
       await this.neo4jService.createRelationship({
         id: `rel-${patientId}-${diagId}`,

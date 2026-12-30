@@ -23,6 +23,7 @@ export class PostgresService implements OnModuleInit, OnModuleDestroy {
   private inMemoryDecisions: ClinicalDecisionPayload[] = [];
   private inMemoryFhirBundles: Map<string, any> = new Map();
   private inMemoryAuditLogs: Array<{ id: string; action: string; details: any; timestamp: string }> = [];
+  private inMemoryIntakeSessions: Map<string, any> = new Map();
 
   hashPassword(password: string): string {
     return crypto.createHash('sha256').update(password).digest('hex');
@@ -253,6 +254,12 @@ export class PostgresService implements OnModuleInit, OnModuleDestroy {
           action VARCHAR(100) NOT NULL,
           details JSONB,
           timestamp TIMESTAMPTZ DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS intake_sessions (
+          id VARCHAR(64) PRIMARY KEY,
+          data JSONB NOT NULL,
+          updated_at TIMESTAMPTZ DEFAULT NOW()
         );
 
         CREATE TABLE IF NOT EXISTS sync_dicom_cache (
@@ -1237,5 +1244,41 @@ export class PostgresService implements OnModuleInit, OnModuleDestroy {
       }
     }
     return stats;
+  }
+
+  async saveIntakeSession(session: { id: string; [key: string]: any }): Promise<void> {
+    this.inMemoryIntakeSessions.set(session.id, session);
+    if (!this.isConnected || !this.pool) return;
+    try {
+      await this.pool.query(
+        `INSERT INTO intake_sessions (id, data, updated_at)
+         VALUES ($1, $2, NOW())
+         ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
+        [session.id, JSON.stringify(session)],
+      );
+    } catch (e: any) {
+      this.logger.warn(`Failed to persist intake session ${session.id}: ${e.message}`);
+    }
+  }
+
+  async getIntakeSession<T = any>(sessionId: string): Promise<T | null> {
+    const cached = this.inMemoryIntakeSessions.get(sessionId);
+    if (cached) return cached as T;
+    if (!this.isConnected || !this.pool) return null;
+    try {
+      const res = await this.pool.query(
+        `SELECT data FROM intake_sessions WHERE id = $1 LIMIT 1`,
+        [sessionId],
+      );
+      const data = res.rows[0]?.data;
+      if (data) {
+        this.inMemoryIntakeSessions.set(sessionId, data);
+        return data as T;
+      }
+      return null;
+    } catch (e: any) {
+      this.logger.warn(`Failed to read intake session ${sessionId}: ${e.message}`);
+      return null;
+    }
   }
 }

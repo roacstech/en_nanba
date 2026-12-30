@@ -30,34 +30,52 @@ export class NormalizationService {
     return list;
   }
 
-  // Live Semantic Search across ICD-11, RxNorm, LOINC, UCUM, and FHIR using Gemini + Qdrant vectors
+  // Live Semantic Search across ICD-11, RxNorm, LOINC, UCUM, and FHIR using Vector Index + Local Dictionary + LLM fallback
   async aiSearchTerminology(query: string, system?: string): Promise<MedicalCode[]> {
     this.logger.log(`AI Search Terminology query: "${query}" (system: ${system || 'ALL'})`);
 
-    // 1. Try Gemini Live AI Search
-    const aiResults = await this.llmService.aiSearchTerminology(query, system);
-    if (aiResults && aiResults.length > 0) {
-      return aiResults;
+    // 1. Fast substring & Qdrant Vector Semantic Search (< 5ms)
+    const qLower = query.trim().toLowerCase();
+    const substringMatches = MEDICAL_DICTIONARIES.filter(item => {
+      const matchSys = !system || system === 'ALL' || item.system.toUpperCase() === system.toUpperCase();
+      const matchText =
+        item.display.toLowerCase().includes(qLower) ||
+        item.code.toLowerCase().includes(qLower) ||
+        (item.description && item.description.toLowerCase().includes(qLower));
+      return matchSys && matchText;
+    }).slice(0, 10);
+
+    if (substringMatches.length > 0) {
+      return substringMatches;
     }
 
-    // 2. Vector Semantic Search via Qdrant
     const vectorResults = await this.qdrantService.searchTerminology(query, system, 10);
-    if (vectorResults && vectorResults.length > 0) {
+    if (vectorResults.length > 0 && (vectorResults[0].score || 0) >= 0.55) {
       return vectorResults;
     }
 
-    // 3. Substring match fallback
-    const qLower = query.toLowerCase();
-    return MEDICAL_DICTIONARIES.filter(item => {
-      const matchSys = !system || system === 'ALL' || item.system.toUpperCase() === system.toUpperCase();
-      const matchText = item.display.toLowerCase().includes(qLower) || item.code.toLowerCase().includes(qLower) || (item.description && item.description.toLowerCase().includes(qLower));
-      return matchSys && matchText;
-    }).slice(0, 10);
+    // 2. Try In-House LLM Search for unseen / complex terminology (with 15s cap + graceful fallback)
+    try {
+      const aiResults = await Promise.race([
+        this.llmService.aiSearchTerminology(query, system),
+        new Promise<MedicalCode[]>((_, reject) =>
+          setTimeout(() => reject(new Error('LLM terminology search timeout')), 15000),
+        ),
+      ]);
+      if (aiResults && aiResults.length > 0) {
+        return aiResults;
+      }
+    } catch (err: any) {
+      this.logger.warn(`LLM terminology search fallback to vector index: ${err.message}`);
+    }
+
+    return vectorResults;
   }
 
   // Exact & Semantic Search for single term
   async normalizeTerm(term: string, system?: string, limit: number = 5): Promise<MedicalCode[]> {
-    return this.aiSearchTerminology(term, system);
+    const results = await this.aiSearchTerminology(term, system);
+    return results.slice(0, Math.max(1, limit || 5));
   }
 
   // Ingest unstructured clinical note, extract entities via Gemini, normalize them, and write to graph & ledger
@@ -223,37 +241,46 @@ export class NormalizationService {
     };
   }
 
-  // Clinical Entity Extraction & Normalization via Gemini with vector cross-referencing
+  // Clinical Entity Extraction & Normalization via In-House LLM with resilient rule & vector fallback
   private async extractAndNormalizeEntities(text: string, source: string): Promise<ExtractedClinicalEntity[]> {
     const entities: ExtractedClinicalEntity[] = [];
 
-    // 1. Primary Extraction: Live Gemini AI Engine
-    const aiExtracted = await this.llmService.extractAndNormalizeWithAi(text);
-    if (aiExtracted && aiExtracted.length > 0) {
-      for (const item of aiExtracted) {
-        entities.push({
-          id: `ent-ai-${Date.now()}-${entities.length + 1}`,
-          rawText: item.rawText,
-          type: item.type,
-          value: item.value,
-          unit: item.unit,
-          matchedCode: {
-            code: item.code,
-            display: item.display,
-            system: item.system,
-            category: item.category,
-            description: item.description,
-            score: item.confidence,
-          },
-          confidence: item.confidence,
-          provenance: {
-            source,
-            extractedAt: new Date().toISOString(),
-            status: 'verified',
-          },
-        });
+    // 1. Primary Extraction: In-House LLM (capped at 20s with graceful fallback to rule + vector engine)
+    try {
+      const aiExtracted = await Promise.race([
+        this.llmService.extractAndNormalizeWithAi(text),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('LLM extraction timeout')), 20000),
+        ),
+      ]);
+      if (aiExtracted && aiExtracted.length > 0) {
+        for (const item of aiExtracted) {
+          entities.push({
+            id: `ent-ai-${Date.now()}-${entities.length + 1}`,
+            rawText: item.rawText,
+            type: item.type,
+            value: item.value,
+            unit: item.unit,
+            matchedCode: {
+              code: item.code,
+              display: item.display,
+              system: item.system,
+              category: item.category,
+              description: item.description,
+              score: item.confidence,
+            },
+            confidence: item.confidence,
+            provenance: {
+              source,
+              extractedAt: new Date().toISOString(),
+              status: 'verified',
+            },
+          });
+        }
+        return entities;
       }
-      return entities;
+    } catch (err: any) {
+      this.logger.warn(`LLM entity extraction unavailable (${err.message}). Using rule & vector fallback.`);
     }
 
     // 2. Resilient Rule & Vector Extraction Fallback
@@ -294,6 +321,25 @@ export class NormalizationService {
             source,
             extractedAt: new Date().toISOString(),
             status: bestMatch && (bestMatch.score || 0) > 0.6 ? 'verified' : 'ai-derived',
+          },
+        });
+      }
+    }
+
+    if (entities.length === 0 && text.trim().length > 0) {
+      const semanticMatches = await this.qdrantService.searchTerminology(text, undefined, 3);
+      for (const bestMatch of semanticMatches) {
+        if ((bestMatch.score || 0) < 0.25) continue;
+        entities.push({
+          id: `ent-vec-${Date.now()}-${entities.length + 1}`,
+          rawText: text.trim(),
+          type: bestMatch.system === 'RxNorm' ? 'medication' : bestMatch.system === 'LOINC' ? 'investigation' : 'diagnosis',
+          matchedCode: bestMatch,
+          confidence: bestMatch.score || 0.75,
+          provenance: {
+            source,
+            extractedAt: new Date().toISOString(),
+            status: 'ai-derived',
           },
         });
       }

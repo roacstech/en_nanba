@@ -2,7 +2,7 @@ import { Controller, Post, Get, Body, Query, Param } from '@nestjs/common';
 import { NormalizationService } from './normalization.service';
 import { ExternalTerminologiesService } from './external-terminologies.service';
 import { TerminologySyncService } from './terminology-sync.service';
-import { IngestTextDto, IngestFhirDto, NormalizeQueryDto } from '../common/dto/clinical.dto';
+import { IngestTextDto, IngestFhirDto, NormalizeQueryDto, VerifyInteractionsDto, ValidateFhirDto } from '../common/dto/clinical.dto';
 
 @Controller(['api', ''])
 export class NormalizationController {
@@ -301,13 +301,13 @@ export class NormalizationController {
   }
 
   @Post('normalize/verify-interactions')
-  async verifyInteractions(@Body('rxcuis') rxcuis: string[]) {
-    return this.externalTerminologies.checkDrugInteractions(rxcuis || []);
+  async verifyInteractions(@Body() dto: VerifyInteractionsDto) {
+    return this.externalTerminologies.checkDrugInteractions(dto.rxcuis || []);
   }
 
   @Post('normalize/validate-fhir')
-  async validateFhir(@Body('fhirBundle') fhirBundle: any) {
-    return this.externalTerminologies.validateFhirBundle(fhirBundle);
+  async validateFhir(@Body() dto: ValidateFhirDto) {
+    return this.externalTerminologies.validateFhirBundle(dto.fhirBundle);
   }
 
   @Get('normalize/sync/status')

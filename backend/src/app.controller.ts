@@ -23,6 +23,7 @@ export class AppController {
         contradictionRadar: '/api/graph/:patientId/radar',
         medicalDictionaries: '/api/dictionaries',
         aiReasoning: '/api/ai/reasoning',
+        aiMissingInformation: '/api/ai/missing-information',
       },
       doctorWorkspaceUI: 'http://localhost:3000',
     };
