@@ -1076,6 +1076,18 @@ export class ExternalTerminologiesService implements OnModuleDestroy {
     if (q === 'meningitis') {
       queries.push('infectious meningitis, not elsewhere classified', 'meningitis, unspecified');
     }
+    if (/\b(?:hypertension|high\s+blood\s+pressure)\b/i.test(q) && !/\b(?:ocular|pulmonary|portal|intracranial|renal|gestational)\b/i.test(q)) {
+      queries.push('essential hypertension');
+    }
+    if (/\bacute\s+coronary\s+syndrome\b/i.test(q)) {
+      queries.push('acute ischaemic heart disease', 'acute myocardial infarction');
+    }
+    if (/\b(?:chest\s+discomfort|chest\s+tightness|chest\s+pain)\b/i.test(q)) {
+      queries.push('chest pain, unspecified', 'pain in throat or chest');
+    }
+    if (q === 'tachycardia') {
+      queries.push('tachycardia, unspecified');
+    }
     if (/\benteric\b/i.test(q)) {
       queries.push('typhoid fever');
     }
@@ -1195,15 +1207,13 @@ export class ExternalTerminologiesService implements OnModuleDestroy {
           if (!code || code.toLowerCase().startsWith('block') || !title) return;
           const titleLower = title.toLowerCase();
           const titleWords = titleLower.split(/[^a-z0-9]+/).filter(Boolean);
-          let matchedCount = 0;
-          for (const qt of queryTokens) {
-            if (titleWords.includes(qt)) matchedCount += 2;
-            else if (titleLower.includes(qt)) matchedCount += 1;
-          }
-          if (matchedCount === 0) return;
-          // Require meaningful coverage (>= 2 points or all tokens matched) and penalize overly long specific subtypes
-          if (matchedCount < 2 && queryTokens.length > 1) return;
-          const score = matchedCount * 10 - titleWords.length * 0.25;
+          const matchedWords = queryTokens.filter(qt => titleWords.includes(qt));
+          const matchedSubstr = queryTokens.filter(qt => !titleWords.includes(qt) && titleLower.includes(qt));
+          const distinctMatched = matchedWords.length + matchedSubstr.length;
+          if (distinctMatched === 0) return;
+          if (queryTokens.length >= 2 && distinctMatched < queryTokens.length) return;
+          const points = matchedWords.length * 12 + matchedSubstr.length * 5;
+          const score = points - titleWords.length * 0.25;
           if (score > bestScore) {
             bestScore = score;
             bestEntry = { code, display: title, category };
@@ -1217,7 +1227,7 @@ export class ExternalTerminologiesService implements OnModuleDestroy {
           scoreTitle(fCodeLower.toUpperCase(), fEntry.title, `Chapter ${fEntry.chapterNo || 'MMS'} - WHO ICD-11 Official Classification`);
         }
 
-        if (bestEntry && bestScore >= 12) {
+        if (bestEntry && bestScore >= 10) {
           localMatch = bestEntry;
         }
       }

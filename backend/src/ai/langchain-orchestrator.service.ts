@@ -152,7 +152,7 @@ CRITICAL INSTRUCTION: You MUST return a single, valid, strictly formatted JSON o
 Keep every string concise (1 short sentence), with at most 2 differentialDiagnoses, 2 missingInformation items, 2 evidenceCitations, and 2 items per recommendedPlan array.
 CODING RULE: Always use official WHO ICD-11 MMS codes ONLY (e.g. MG26, 1D9Z, 1D2Z, 1A07, 8A84, CA07, CA00). NEVER use ICD-10 codes (such as R51.9, J20.9, R50-R77) or ICD-9 numeric codes (such as 078.9, 079.9).
 STRICT GROUNDING: Before generating any conditionName under differentialDiagnoses, perform a comprehensive, complaint-specific clinical gap analysis and populate missingInformation with the key missing history, exam, or vital parameters for that complaint. Base differentialDiagnoses and supportingEvidence ONLY on symptoms, vitals, and labs explicitly present in the case. Every differentialDiagnosis MUST have at least 1 supportingEvidence from the note—do NOT pad with unsupported diagnoses (e.g. Tuberculosis without cough/weight loss, or Diabetes/Angina without relevant findings).
-ORGAN-SPECIFIC DIAGNOSIS RULE: NEVER include an organ-specific diagnosis unless its defining localizing symptoms are explicitly documented in the encounter note. In particular, if cough, cold, runny nose, nasal congestion, sore throat, sputum, and shortness of breath are absent, DO NOT include Upper Respiratory Tract Infection, Common Cold, Sinusitis, Bronchitis, Pharyngitis, or Pneumonia anywhere in differentialDiagnoses, evidenceCitations, or suggestedInvestigations (not even as LOW). Focus differentialDiagnoses strictly on the documented symptoms (for example systemic febrile illnesses, viral syndrome, enteric/vector-borne fever, or headache syndromes when only fever and headache are documented). NEVER invent unmentioned lab values. NEVER flag equivalent age/demographic phrasing (e.g. "45 years old" vs "45-year-old male") as a contradiction.
+ORGAN-SPECIFIC DIAGNOSIS RULE: NEVER include an organ-specific diagnosis unless its defining localizing symptoms are explicitly documented in the encounter note. In particular, if cough, cold, runny nose, nasal congestion, sore throat, sputum, and shortness of breath are absent, DO NOT include Upper Respiratory Tract Infection, Common Cold, Sinusitis, Bronchitis, Pharyngitis, or Pneumonia anywhere in differentialDiagnoses, evidenceCitations, or suggestedInvestigations (not even as LOW). Only consider infectious/viral syndromes when fever or infectious symptoms are documented; match every diagnosis strictly to the organ system and symptoms actually present in the note. NEVER invent unmentioned lab values. NEVER flag equivalent age/demographic phrasing (e.g. "45 years old" vs "45-year-old male") as a contradiction.
 Do NOT include any markdown backticks or commentary outside the JSON.`;
 
     const demographicsLine = patient
@@ -199,6 +199,11 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
     const answeredExcludeSet = intakeSession
       ? new Set(Object.keys(intakeSession.answeredFields))
       : undefined;
+    validatedResponse.patientSummary = this.resolvePatientSummary(
+      maskResult.sanitizedText,
+      patient,
+      validatedResponse.patientSummary,
+    );
     validatedResponse.keyFindings = this.resolveKeyFindings(
       maskResult.sanitizedText,
       patient,
@@ -279,6 +284,16 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
             ),
         );
       }
+      const bpMatch = lowerNoteForGrounding.match(/\b(\d{2,3})\s*\/\s*(\d{2,3})\b/);
+      if (bpMatch) {
+        const sys = Number(bpMatch[1]);
+        const dia = Number(bpMatch[2]);
+        if (sys >= 95 && sys <= 135 && dia >= 60 && dia <= 85) {
+          validatedResponse.contradictionsIdentified = validatedResponse.contradictionsIdentified.filter(
+            c => !/\b(?:hypertension|hypotension|high\s+blood\s+pressure|low\s+blood\s+pressure)\b/i.test(c.hazard || ''),
+          );
+        }
+      }
     }
 
     if (Array.isArray(validatedResponse.differentialDiagnoses)) {
@@ -305,6 +320,13 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
       if (noHeadache) {
         validatedResponse.differentialDiagnoses = validatedResponse.differentialDiagnoses.filter(
           d => !/\b(?:tension\s+headache|migraine|cluster\s+headache|primary\s+headache|^headache)\b/i.test(d.conditionName || ''),
+        );
+      }
+      const noChestPain =
+        /\b(?:no|without|denies?|denied)\s+(?:any\s+)?chest\s*pain\b|\bchest\s*pain\s*:\s*no\b/i.test(lowerNoteForGrounding);
+      if (noChestPain && !/\b(?:troponin|st\s+elevation|ecg\s+changes|angina)\b/i.test(lowerNoteForGrounding)) {
+        validatedResponse.differentialDiagnoses = validatedResponse.differentialDiagnoses.filter(
+          d => !/\b(?:angina|myocardial\s+infarction|acute\s+coronary)\b/i.test(d.conditionName || ''),
         );
       }
       const isRespiratoryDiagRe =
@@ -624,6 +646,7 @@ Instructions:
           answeredSet,
           denialHintText,
           6,
+          session.round === 1,
         );
 
     const hasAdditionalFollowUp =
@@ -651,6 +674,7 @@ Instructions:
             answeredSet,
             denialHintText,
             6,
+            session.round === 1,
           );
         }
       } catch (err: any) {
@@ -666,7 +690,7 @@ Instructions:
       sessionId: session.id,
       round: session.round,
       isComplete: remainingMissing.length === 0,
-      patientSummary: validated.patientSummary,
+      patientSummary: this.resolvePatientSummary(maskResult.sanitizedText, patient, validated.patientSummary),
       keyFindings: this.resolveKeyFindings(maskResult.sanitizedText, patient, validated.keyFindings || []),
       missingInformation: remainingMissing,
       compiledClinicalNote: maskResult.sanitizedText,
@@ -819,6 +843,21 @@ Return ONLY valid JSON:
       .join('. ');
   }
 
+  private resolvePatientSummary(
+    sanitizedNote: string,
+    patient: any,
+    candidateSummary?: string,
+  ): string {
+    const clean = (candidateSummary || '').trim();
+    if (!clean) return sanitizedNote;
+    const grounded = this.resolveKeyFindings(sanitizedNote, patient, [clean]);
+    if (grounded.length === 1 && grounded[0].toLowerCase() === clean.toLowerCase()) {
+      return clean;
+    }
+    const firstSentence = sanitizedNote.split(/[.\n]/)[0]?.trim() || sanitizedNote;
+    return firstSentence;
+  }
+
   private resolveKeyFindings(
     sanitizedNote: string,
     patient: any,
@@ -846,7 +885,63 @@ Return ONLY valid JSON:
       /\b(?:without\s+(?:\w+\s+){0,2}specified|not\s+(?:specified|mentioned|provided|documented|recorded)|no\s+mention\s+(?:of\b)?|unavailable|missing|unknown)\b/i.test(
         f,
       );
-    const validFindings = nonEmpty.filter(f => !hasHallucinatedNumber(f) && !isMetaGapPhrase(f));
+    const normalizeRoot = (w: string): string =>
+      w
+        .toLowerCase()
+        .replace(/^voimit\w*|^vommit\w*|^vomit\w*$/, 'vomit')
+        .replace(/^cough\w*$/, 'cough')
+        .replace(/^headache\w*$/, 'headache')
+        .replace(/^fever\w*|^febrile$/, 'fever')
+        .replace(/^temp(?:erature)?$/, 'temp')
+        .replace(/^afebrile$/, 'afebrile');
+    const sourceNormalized = `${sourceContext} ${hasMeasuredTemperatureWords(sourceContext)}`;
+    function hasMeasuredTemperatureWords(ctx: string): string {
+      return /°\s*[fc]|\b(?:9[4-9]|10[0-9]|3[4-9]|4[0-3])(?:\.\d+)?\s*°?\s*[fc]\b/i.test(ctx)
+        ? 'temp temperature fever'
+        : '';
+    }
+    const sourceWords = new Set(
+      sourceNormalized
+        .split(/[^a-z0-9°]+/)
+        .map(normalizeRoot)
+        .filter(w => w.length >= 3),
+    );
+    const stopWords = new Set([
+      'no', 'not', 'none', 'without', 'denies', 'denied', 'absent', 'negative', 'positive',
+      'yes', 'mild', 'moderate', 'severe', 'patient', 'male', 'female', 'old', 'year', 'years',
+      'day', 'days', 'week', 'weeks', 'month', 'months', 'with', 'for', 'from', 'since', 'last',
+      'the', 'and', 'or', 'of', 'in', 'on', 'at', 'to', 'is', 'was', 'has', 'have', 'had',
+      'recent', 'changes', 'history', 'normal', 'symptoms', 'symptom', 'finding', 'findings',
+      'presenting', 'presents', 'available', 'reported', 'elevated', 'currently', 'associated',
+    ]);
+    const isUngroundedFinding = (finding: string): boolean => {
+      const fLower = finding.toLowerCase();
+      const tokens = fLower
+        .split(/[^a-z0-9]+/)
+        .map(normalizeRoot)
+        .filter(w => w.length >= 3 && !stopWords.has(w) && !/^\d+$/.test(w));
+      if (tokens.length === 0) return false;
+      const isNegativeFinding = /\b(?:no|without|denies?|denied|absent|negative)\b/i.test(fLower) || /:\s*no\b/i.test(fLower);
+      if (isNegativeFinding) {
+        const noteHasNegation = /\b(?:no|without|denies?|denied|absent|negative)\b|:\s*no\b/i.test(sourceContext);
+        if (!noteHasNegation) return true;
+        const negMatches = Array.from(
+          fLower.matchAll(/\b(?:no|without|denies?|denied|absent|negative)\s+([^.;,]+)/gi),
+        ).flatMap(m =>
+          m[1]
+            .split(/[^a-z0-9]+/)
+            .map(normalizeRoot)
+            .filter(w => w.length >= 3 && !stopWords.has(w) && !/^\d+$/.test(w)),
+        );
+        const checkTokens = negMatches.length > 0 ? negMatches : tokens;
+        return !checkTokens.every(t => sourceWords.has(t));
+      }
+      return !tokens.some(t => sourceWords.has(t));
+    };
+
+    const validFindings = nonEmpty.filter(
+      f => !hasHallucinatedNumber(f) && !isMetaGapPhrase(f) && !isUngroundedFinding(f),
+    );
     const dedupeFindings = (list: string[]): string[] =>
       list.filter((item, idx) => {
         const lower = item.toLowerCase();
@@ -858,10 +953,7 @@ Return ONLY valid JSON:
         });
       });
 
-    if (validFindings.length > 0 && validFindings.length === nonEmpty.filter(f => !hasHallucinatedNumber(f)).length) {
-      return dedupeFindings(validFindings);
-    }
-    if (validFindings.length > 0 && nonEmpty.every(f => !hasHallucinatedNumber(f))) {
+    if (validFindings.length > 0) {
       return dedupeFindings(validFindings);
     }
 
@@ -959,6 +1051,7 @@ Return ONLY valid JSON:
     excludeFields?: Set<string>,
     followUpExtraText?: string,
     maxItems = 4,
+    isInitialRound = false,
   ): MissingInformationItem[] {
     const lowerNote = rawNote.toLowerCase();
     const isExplicitlyAbsent = (vitalPattern: string): boolean => {
@@ -1025,7 +1118,7 @@ Return ONLY valid JSON:
       ) || /\bwas\s+mentioned\s+in\s+(?:the\s+)?(?:clinical\s+|encounter\s+)?notes?\b/i.test(reason.trim());
 
     const isRoutineLowValueField = (fieldBase: string): boolean =>
-      /\b(?:medications?|allerg(?:y|ies)|family\s*history|previous\s*illness(?:es)?|(?:past\s*)?medical\s*history|lab\s*results?|travel\s*history|social\s*history)\b/i.test(
+      /\b(?:medications?|allerg(?:y|ies)|family\s*history|previous\s*illness(?:es)?|(?:past\s*)?medical\s*history|lab\s*results?|travel(?:\s+(?:history|or\s+exposure))?|social\s*history)\b/i.test(
         fieldBase,
       );
 
@@ -1069,11 +1162,14 @@ Return ONLY valid JSON:
     };
 
     const deniedRootsInCorpus = Array.from(
-      new Set(
-        Array.from(
-          denialCorpus.matchAll(/\b(?:no|without|denies?|denied)\s+(?:any\s+)?([a-z]{4,20})\b/g),
+      new Set([
+        ...Array.from(
+          denialCorpus.matchAll(/\b(?:no|without|denies?|denied)\s+(?:any\s+)?([a-z]{4,20})(?:\s+(?:and|or)\s+(?:no\s+)?([a-z]{4,20}))?\b/g),
+        ).flatMap(m => [m[1], m[2]].filter(Boolean).map(normalizeSymptomStems)),
+        ...Array.from(
+          denialCorpus.matchAll(/\b([a-z]{4,20})\s*:\s*(?:no|none|absent|negative)\b/g),
         ).map(m => normalizeSymptomStems(m[1])),
-      ),
+      ]),
     ).filter(w => !/^(?:history|symptoms?|signs?|other|known|chronic)$/.test(w));
 
     const canonicalKey = (field: string): string => {
@@ -1094,7 +1190,13 @@ Return ONLY valid JSON:
       if (/^(photophobia|light\s*sensitivity|sensitivity\s*to\s*light)$/.test(f)) return 'photophobia';
       if (/^(associatedsymptoms|associated\s*symptoms|other\s*symptoms)$/.test(f)) return 'associatedsymptoms';
       if (/^(medical\s*history|past\s*medical\s*history|pmh)$/.test(f)) return 'medicalhistory';
-      return f;
+      const normalizedBag = f
+        .replace(/\b(?:of|the|in|on|patient'?s|any)\b/g, ' ')
+        .split(/[^a-z0-9]+/)
+        .filter(Boolean)
+        .sort()
+        .join('|');
+      return normalizedBag || f;
     };
 
     const hasTemperatureMention =
@@ -1194,6 +1296,7 @@ Return ONLY valid JSON:
       if (/swelling/.test(fieldBase) && hasJointSwellingMention) return true;
       if (/(bp|blood.?pressure|hemodynamic)/.test(fieldBase) && (hasBloodPressure || !bpClinicallyIndicated)) return true;
       if (
+        (isInitialRound && isRoutineLowValueField(fieldBase)) ||
         (isRoutineLowValueField(fieldBase) && item.importance === 'LOW') ||
         (isLazyReason(item.reason || '') && (item.importance === 'LOW' || isRoutineLowValueField(fieldBase)))
       ) {
