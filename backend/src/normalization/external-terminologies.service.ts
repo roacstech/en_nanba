@@ -1050,6 +1050,48 @@ export class ExternalTerminologiesService implements OnModuleDestroy {
   // =========================================================================
   // 4. ICD-11: WHO ICD-11 API / High-Precision Curated Index
   // =========================================================================
+  isValidIcd11Code(code?: string): boolean {
+    const clean = (code || '').trim().toLowerCase();
+    if (!clean || clean === 'n/a' || clean === 'unmapped' || clean === 'who-match') return false;
+    if (this.foundationMap.has(clean)) return true;
+    if (this.fullIcd11Diseases.some(d => d.code && d.code.toLowerCase() === clean)) return true;
+    if (MEDICAL_DICTIONARIES.some(d => d.system === 'ICD-11' && d.code?.toLowerCase() === clean)) return true;
+    return false;
+  }
+
+  private expandIcd11ClinicalQuery(q: string): string[] {
+    const queries: string[] = [];
+    if (/\b(?:systemic\s+febrile|acute\s+febrile|febrile\s+illness|pyrexia)\b/i.test(q)) {
+      queries.push('fever of other or unknown origin', 'fever of unknown origin');
+    }
+    if (/\bviral\s+(?:syndrome|illness|infection|fever)\b/i.test(q)) {
+      queries.push('unspecified viral infection of unspecified site', 'unspecified viral infection');
+    }
+    if (/\bcommon\s+cold\b/i.test(q)) {
+      queries.push('acute nasopharyngitis');
+    }
+    if (/\b(?:upper\s+respiratory\s+tract\s+infection|urti)\b/i.test(q)) {
+      queries.push('acute upper respiratory infections of multiple and unspecified sites');
+    }
+    if (q === 'meningitis') {
+      queries.push('infectious meningitis, not elsewhere classified', 'meningitis, unspecified');
+    }
+    if (/\benteric\b/i.test(q)) {
+      queries.push('typhoid fever');
+    }
+    if (/\b(?:vector[- ]borne\s+fever|dengue)\b/i.test(q)) {
+      queries.push('dengue fever, unspecified');
+    }
+    if (/\bear\s+infection\b/i.test(q)) {
+      queries.push('otitis media');
+    }
+    if (/\b(?:stomach\s+ache|stomachache|epigastric\s+pain)\b/i.test(q)) {
+      queries.push('abdominal or pelvic pain', 'gastritis');
+    }
+    queries.push(q);
+    return queries;
+  }
+
   async verifyIcd11(term: string): Promise<Icd11VerificationResult> {
     const rawTerm = (term || '').trim();
     if (!rawTerm ||
@@ -1066,22 +1108,120 @@ export class ExternalTerminologiesService implements OnModuleDestroy {
     }
 
     const q = rawTerm.toLowerCase();
+    const expandedQueries = this.expandIcd11ClinicalQuery(q);
 
-    // 1. Local-first check in the full official WHO ICD-11 dataset (34,663 entries!) & MEDICAL_DICTIONARIES (< 0.1ms)
-    const exactCode = this.fullIcd11Diseases.find(d => d.code && d.code.toLowerCase() === q);
-    const localMatch = exactCode || this.fullIcd11Diseases.find(
-      d => d.display && (
-        d.display.toLowerCase() === q ||
-        d.display.toLowerCase().includes(q) ||
-        q.includes(d.display.toLowerCase())
-      )
-    ) || MEDICAL_DICTIONARIES.find(
-      d => d.system === 'ICD-11' && (
-        d.display.toLowerCase().includes(q) ||
-        d.code.toLowerCase() === q ||
-        d.description?.toLowerCase().includes(q)
-      )
-    );
+    // 1. Local-first check in the full official WHO ICD-11 dataset (34,663 entries) & Foundation tabulation (< 2ms)
+    const exactCode = this.fullIcd11Diseases.find(d => d.code && d.code.toLowerCase() === q)
+      || (this.foundationMap.has(q)
+        ? { code: rawTerm.toUpperCase(), display: this.foundationMap.get(q)!.title, category: `Chapter ${this.foundationMap.get(q)!.chapterNo} - WHO ICD-11 MMS` }
+        : undefined);
+
+    let localMatch: { code: string; display: string; category?: string; chapter?: string } | undefined = exactCode;
+
+    if (!localMatch) {
+      const isBiomedicalCode = (code?: string): boolean =>
+        Boolean(code && !/^block/i.test(code) && !/^x[a-z0-9]/i.test(code) && !/^s[a-z0-9]/i.test(code));
+
+      for (const candidateQ of expandedQueries) {
+        if (candidateQ.length < 3) continue;
+        localMatch =
+          this.fullIcd11Diseases.find(
+            d => d.display && isBiomedicalCode(d.code) && d.display.toLowerCase() === candidateQ,
+          ) ||
+          this.fullIcd11Diseases.find(
+            d => d.display && isBiomedicalCode(d.code) && (
+              d.display.toLowerCase().includes(candidateQ) ||
+              (d.display.length >= 6 && candidateQ.includes(d.display.toLowerCase()))
+            ),
+          );
+        if (localMatch) break;
+
+        for (const [fCodeLower, fEntry] of this.foundationMap.entries()) {
+          if (!isBiomedicalCode(fCodeLower) || !fEntry.title) continue;
+          const titleLower = fEntry.title.toLowerCase();
+          if (
+            titleLower === candidateQ ||
+            titleLower.includes(candidateQ) ||
+            (titleLower.length >= 6 && candidateQ.includes(titleLower))
+          ) {
+            localMatch = {
+              code: fCodeLower.toUpperCase(),
+              display: fEntry.title,
+              category: `Chapter ${fEntry.chapterNo || 'MMS'} - WHO ICD-11 Official Classification`,
+            };
+            break;
+          }
+        }
+        if (localMatch) break;
+      }
+    }
+
+    if (!localMatch) {
+      localMatch = MEDICAL_DICTIONARIES.find(
+        d => d.system === 'ICD-11' && (
+          d.display.toLowerCase().includes(q) ||
+          d.code.toLowerCase() === q ||
+          d.description?.toLowerCase().includes(q)
+        ),
+      );
+    }
+
+    // 1b. Clinical token-overlap search over full WHO ICD-11 index (catches phrasing differences like "Systemic Febrile Illness")
+    if (!localMatch && q.length >= 4) {
+      const stopWords = new Set([
+        'of', 'and', 'the', 'or', 'in', 'to', 'with', 'without', 'other', 'specified',
+        'unspecified', 'syndrome', 'illness', 'disease', 'disorder', 'acute', 'chronic',
+        'systemic', 'mild', 'moderate', 'severe', 'site', 'not', 'elsewhere', 'classified',
+      ]);
+      const synonymToken = (w: string): string => {
+        if (w === 'febrile' || w === 'pyrexia') return 'fever';
+        if (w === 'cephalalgia') return 'headache';
+        if (w === 'enteric') return 'typhoid';
+        return w;
+      };
+      const queryTokens = Array.from(
+        new Set(
+          q.split(/[^a-z0-9]+/)
+            .map(synonymToken)
+            .filter(w => w.length >= 3 && !stopWords.has(w)),
+        ),
+      );
+
+      if (queryTokens.length > 0) {
+        let bestScore = 0;
+        let bestEntry: { code: string; display: string; category?: string } | undefined;
+
+        const scoreTitle = (code: string, title: string, category?: string) => {
+          if (!code || code.toLowerCase().startsWith('block') || !title) return;
+          const titleLower = title.toLowerCase();
+          const titleWords = titleLower.split(/[^a-z0-9]+/).filter(Boolean);
+          let matchedCount = 0;
+          for (const qt of queryTokens) {
+            if (titleWords.includes(qt)) matchedCount += 2;
+            else if (titleLower.includes(qt)) matchedCount += 1;
+          }
+          if (matchedCount === 0) return;
+          // Require meaningful coverage (>= 2 points or all tokens matched) and penalize overly long specific subtypes
+          if (matchedCount < 2 && queryTokens.length > 1) return;
+          const score = matchedCount * 10 - titleWords.length * 0.25;
+          if (score > bestScore) {
+            bestScore = score;
+            bestEntry = { code, display: title, category };
+          }
+        };
+
+        for (const d of this.fullIcd11Diseases) {
+          scoreTitle(d.code, d.display, (d as any).category || (d as any).chapter);
+        }
+        for (const [fCodeLower, fEntry] of this.foundationMap.entries()) {
+          scoreTitle(fCodeLower.toUpperCase(), fEntry.title, `Chapter ${fEntry.chapterNo || 'MMS'} - WHO ICD-11 Official Classification`);
+        }
+
+        if (bestEntry && bestScore >= 12) {
+          localMatch = bestEntry;
+        }
+      }
+    }
 
     if (localMatch) {
       return {
