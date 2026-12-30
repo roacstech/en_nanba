@@ -268,6 +268,17 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
             );
         }
       }
+      const hasNumericTemp =
+        /(?:^|[\s,(])\d+(?:\.\d+)?\s*°\s*[fc]\b/i.test(lowerNoteForGrounding) ||
+        /\b(?:9[4-9]|10[0-9]|3[4-9]|4[0-3])(?:\.\d+)?\s*°?\s*[fc]\b/i.test(lowerNoteForGrounding);
+      if (hasNumericTemp) {
+        validatedResponse.contradictionsIdentified = validatedResponse.contradictionsIdentified.filter(
+          c =>
+            !/\b(?:inadequate|missing|unknown|unmeasured)\b.*\btemp(?:erature)?\b|\btemp(?:erature)?\b.*\b(?:not\s+measured|missing|unknown|inadequate)\b/i.test(
+              c.hazard || '',
+            ),
+        );
+      }
     }
 
     if (Array.isArray(validatedResponse.differentialDiagnoses)) {
@@ -289,6 +300,13 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
 
       const noNeckStiffness = /\bneck\s*stiffness\s*:\s*no\b|\bno\s+neck\s*stiffness\b/i.test(lowerNoteForGrounding);
       const noPhotophobia = /\bphotophobia\s*:\s*no\b|\bno\s+photophobia\b/i.test(lowerNoteForGrounding);
+      const noHeadache =
+        /\b(?:no|without|denies?|denied)\s+(?:any\s+)?headache\b|\bheadache\s*:\s*no\b/i.test(lowerNoteForGrounding);
+      if (noHeadache) {
+        validatedResponse.differentialDiagnoses = validatedResponse.differentialDiagnoses.filter(
+          d => !/\b(?:tension\s+headache|migraine|cluster\s+headache|primary\s+headache|^headache)\b/i.test(d.conditionName || ''),
+        );
+      }
       const isRespiratoryDiagRe =
         /\b(?:upper\s+respiratory|urti|common\s+cold|nasopharyngitis|acute\s+rhinitis|bronchitis|pneumonia|sinusitis|pharyngitis|tonsillitis|respiratory\s+tract\s+infection)\b/i;
       const hasTbSymptoms =
@@ -520,10 +538,10 @@ Instructions:
 - patientSummary: 1 concise sentence summarizing only the documented facts.
 - keyFindings: 1 to 4 concise positive facts strictly stated in the note (never include missing items or "no mention of...").
 - missingInformation: Generate 3 to 4 specific acute triage questions tailored strictly to this patient's symptoms to rule in/out dangerous causes:
-  1) Unmeasured objective vital signs needed to evaluate the active complaints (e.g. exact temperature reading when fever is unmeasured, or SpO2/BP when clinically relevant).
-  2) Specific red-flag warning symptoms for these complaints (such as neck stiffness/photophobia for fever with headache, dyspnea/hemoptysis for respiratory, rash/dehydration for fever).
-  3) Associated localizing symptoms that narrow the differential diagnosis.
-- Ask observable vitals, symptoms, severity, or red flags directly (e.g. "Does the patient have...", never "Is there any mention of..."), and avoid height/weight, allergies, routine meds, stated demographics/duration, or the cause/diagnosis.`
+  1) Unmeasured objective vital signs needed to evaluate the active complaints (e.g. body temperature, SpO2, heart rate, or blood pressure).
+  2) Specific red-flag warning symptoms for these complaints (such as neck stiffness/photophobia for fever with headache, dyspnea/hemoptysis for respiratory, tenderness/rebound/dehydration for abdominal pain or fever).
+  3) Pain severity, onset, or associated localizing symptoms that narrow the differential diagnosis.
+- Ask observable clinical vitals, symptoms, severity, or red flags directly (e.g. "Does the patient have...", never "Is there any mention of...").`
         : `You are an acute clinical triage physician reviewing a follow-up intake session.
 Return ONLY valid JSON:
 {
@@ -594,6 +612,8 @@ Instructions:
       validated.missingInformation || [],
     );
 
+    const denialHintText = [extraNotesText, ...(validated.keyFindings || [])].filter(Boolean).join('. ');
+
     let remainingMissing =
       session.round >= LangChainOrchestratorService.MAX_LOOP_ROUNDS
         ? []
@@ -602,7 +622,7 @@ Instructions:
           patient,
           [...carriedForwardItems, ...filteredPrimaryNew],
           answeredSet,
-          extraNotesText,
+          denialHintText,
           6,
         );
 
@@ -613,11 +633,14 @@ Instructions:
       (remainingMissing.length < 2 || !remainingMissing.some(m => m.importance === 'HIGH') || hasAdditionalFollowUp)
     ) {
       try {
+        const rejectedFromPass1 = (validated.missingInformation || [])
+          .map(m => m.field)
+          .filter(f => f && !remainingMissing.some(r => r.field.toLowerCase() === f.toLowerCase()));
         const dynamicFollowUp = await this.generateDynamicTriageQuestions(
           demographicsLine,
           maskResult.sanitizedText,
           `${answeredLine}${latestUpdateLine}`,
-          remainingMissing.map(m => m.field),
+          [...remainingMissing.map(m => m.field), ...rejectedFromPass1],
         );
         const filteredSecondary = filterSubQuestionsOfPending(remainingMissing, dynamicFollowUp);
         if (filteredSecondary.length > 0) {
@@ -626,7 +649,7 @@ Instructions:
             patient,
             [...remainingMissing, ...filteredSecondary],
             answeredSet,
-            extraNotesText,
+            denialHintText,
             6,
           );
         }
@@ -656,11 +679,11 @@ Instructions:
     answeredLine: string,
     alreadyQueuedFields: string[],
   ): Promise<MissingInformationItem[]> {
-    const triageSystem = `You are an emergency/urgent care triage clinician. Based strictly on the symptoms in the note, generate 3 to 4 HIGH-priority dynamic clinical questions missing from the note:
-- Any unmeasured objective vital sign needed for these symptoms (such as numeric temperature reading when unmeasured, or SpO2/BP when clinically indicated).
-- Specific red-flag warning symptoms required to rule out dangerous conditions for these exact complaints.
-- Important associated localizing symptoms to narrow the differential.
-Focus ONLY on acute clinical observations (never ask allergies, height/weight, routine meds, already-stated duration/demographics, or the cause/diagnosis).
+    const triageSystem = `You are an emergency triage physician. Based strictly on the active symptoms in the note, generate 3 HIGH/MEDIUM-priority acute clinical triage questions NOT yet answered:
+1) Unmeasured vital signs (such as body temperature, SpO2, heart rate, or blood pressure).
+2) Acute red-flag warning symptoms to rule out dangerous conditions for this specific chief complaint.
+3) Symptom severity, character, or associated localizing clinical findings.
+Ask strictly about acute clinical vitals and physical symptoms (not demographics or administrative intake).
 Return ONLY valid JSON:
 {
   "missingInformation": [
@@ -757,12 +780,18 @@ Return ONLY valid JSON:
         .sort((a, b) => b.length - a.length);
 
       for (const c of candidates) {
-        const lowerC = c.toLowerCase();
+        const baseTrimmed = session.baseNote.replace(/[.!?\s]+$/, '').trim().toLowerCase();
+        let cleaned = c;
+        if (baseTrimmed && cleaned.toLowerCase().startsWith(baseTrimmed)) {
+          cleaned = cleaned.slice(baseTrimmed.length).replace(/^[.,;:\s]+/, '').trim();
+        }
+        if (!cleaned) continue;
+        const lowerC = cleaned.toLowerCase();
         const lowerExisting = [session.baseNote, ...session.extraNotes].join(' ').toLowerCase();
         if (!lowerExisting.includes(lowerC)) {
           session.extraNotes = session.extraNotes.filter(n => !lowerC.includes(n.toLowerCase()));
-          session.extraNotes.push(c);
-          roundUpdates.push(c);
+          session.extraNotes.push(cleaned);
+          roundUpdates.push(cleaned);
         }
       }
     }
@@ -971,39 +1000,100 @@ Return ONLY valid JSON:
     const hasJointSwellingMention = /\b(?:joint\s*swelling|jointswelling|swelling|swollen|redness|erythema|warmth)\b/i.test(
       lowerNote,
     );
+    const hasHeartRate =
+      Boolean(patient?.vitals?.heartRate) ||
+      (!isExplicitlyAbsent('hr|heart\\s*rate|pulse') &&
+        /\b(?:hr|heart\s*rate|pulse)\s*(?::|is|of|=)?\s*\d{2,3}\b|\b\d{2,3}\s*bpm\b/i.test(lowerNote));
+    const hasRespiratoryRate =
+      !isExplicitlyAbsent('rr|respiratory\\s*rate') &&
+      /\b(?:rr|respiratory\s*rate|breathing\s*rate)\s*(?::|is|of|=)?\s*\d{1,2}\b|\b\d{1,2}\s*(?:breaths?\s*\/\s*min|bpm)\b/i.test(
+        lowerNote,
+      );
 
     const bpClinicallyIndicated =
       (patient?.chronicConditions?.length ?? 0) > 0 ||
       /\b(?:hypertens\w*|hypotens\w*|dizz\w*|vertigo|syncope|faint\w*|chest\s*pain|angina|palpitat\w*|shortness\s+of\s+breath|dyspnea|orthopnea|edema|cardiac|heart|stroke|diabet\w*|kidney|renal|sepsis|shock)\b/i.test(lowerNote);
 
     const isPurePlaceholderReason = (reason: string): boolean =>
-      /^(?:not\s+(?:explicitly\s+|clearly\s+|specifically\s+|fully\s+|completely\s+)?(?:mentioned|stated|provided|documented|specified|available)(?:\s+in\s+(?:the\s+)?(?:clinical\s+|encounter\s+)?notes?)?|missing|n\/a|unknown)\.?$/i.test(
+      /^(?:not\s+(?:explicitly\s+|clearly\s+|specifically\s+|fully\s+|completely\s+)?(?:mentioned|stated|provided|documented|specified|available|described)(?:\s+in\s+(?:the\s+)?(?:(?:clinical|encounter|previous|latest)\s+)*(?:notes?|patient\s+answers?|answers?))?|no\s+mention(?:\s+of(?:\s+in\s+(?:the\s+)?(?:previous\s+)?notes?)?)?|missing|n\/a|unknown)\.?$/i.test(
         reason.trim(),
       );
 
     const isLazyReason = (reason: string): boolean =>
-      /^(?:[a-z\s/]{1,30}\s+)?(?:not\s+(?:explicitly\s+|clearly\s+|specifically\s+|fully\s+|completely\s+|yet\s+)?(?:mentioned|stated|provided|documented|specified|available|covered)(?:\s+in\s+(?:the\s+)?(?:clinical\s+|encounter\s+)?notes?)?|no\s+mention\s+of\b.*|not\s+enough\s+information.*|missing|n\/a|unknown)\.?$/i.test(
+      /^(?:[a-z\s/]{1,30}\s+)?(?:not\s+(?:explicitly\s+|clearly\s+|specifically\s+|fully\s+|completely\s+|yet\s+)?(?:mentioned|stated|provided|documented|specified|available|covered|described)(?:\s+in\s+(?:the\s+)?(?:(?:clinical|encounter|previous|latest)\s+)*(?:notes?|patient\s+answers?|answers?))?|no\s+mention(?:\s+of\b.*)?|not\s+enough\s+information.*|missing|n\/a|unknown)\.?$/i.test(
         reason.trim(),
       ) || /\bwas\s+mentioned\s+in\s+(?:the\s+)?(?:clinical\s+|encounter\s+)?notes?\b/i.test(reason.trim());
 
     const isRoutineLowValueField = (fieldBase: string): boolean =>
-      /\b(?:medications?|allerg(?:y|ies)|family\s*history|previous\s*illness(?:es)?|past\s*medical\s*history|lab\s*results?|travel\s*history|social\s*history)\b/i.test(
+      /\b(?:medications?|allerg(?:y|ies)|family\s*history|previous\s*illness(?:es)?|(?:past\s*)?medical\s*history|lab\s*results?|travel\s*history|social\s*history)\b/i.test(
         fieldBase,
       );
 
+    const stripFieldPrefix = (val: string): string =>
+      (val || '')
+        .trim()
+        .replace(
+          /^(?:vital\s*signs?|symptoms?|red\s*flags?|clinical\s*findings?|parameters?|physical\s*exam(?:ination)?)\s*:\s*/i,
+          '',
+        )
+        .trim();
+
+    const normalizeSymptomStems = (text: string): string =>
+      (text || '')
+        .toLowerCase()
+        .replace(/\b(?:voimit\w*|vommit\w*|vomiting|vomited|vomit|emesis)\b/g, 'vomit')
+        .replace(/\bcough(?:ing|ed|s)?\b/g, 'cough')
+        .replace(/\bhead\s*aches?\b/g, 'headache')
+        .replace(/\bcolds?\b/g, 'cold')
+        .replace(/\bdiarrh(?:ea|oea)\b/g, 'diarrhea')
+        .replace(/\bnause(?:a|ous)\b/g, 'nausea')
+        .replace(/\bfevers?\b/g, 'fever');
+
+    const denialCorpus = normalizeSymptomStems(`${lowerNote}. ${followUpExtraText || ''}`);
+
+    const isTermExplicitlyDeniedInNote = (term: string): boolean => {
+      const cleanT = normalizeSymptomStems(term).trim();
+      if (cleanT.length < 3) return false;
+      const esc = cleanT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return (
+        new RegExp(
+          `\\b(?:no|without|denies?|denied|absent|negative\\s+for|no\\s+history\\s+of)\\s+(?:any\\s+)?(?:or\\s+)?${esc}\\b`,
+          'i',
+        ).test(denialCorpus) ||
+        new RegExp(
+          `\\b(?:no|without|denies?|denied)\\s+[a-z\\s,]{1,25}\\b(?:and|or)\\s+(?:no\\s+)?${esc}\\b`,
+          'i',
+        ).test(denialCorpus) ||
+        new RegExp(`\\b${esc}\\s*:\\s*(?:no|none|absent|negative)\\b`, 'i').test(denialCorpus)
+      );
+    };
+
+    const deniedRootsInCorpus = Array.from(
+      new Set(
+        Array.from(
+          denialCorpus.matchAll(/\b(?:no|without|denies?|denied)\s+(?:any\s+)?([a-z]{4,20})\b/g),
+        ).map(m => normalizeSymptomStems(m[1])),
+      ),
+    ).filter(w => !/^(?:history|symptoms?|signs?|other|known|chronic)$/.test(w));
+
     const canonicalKey = (field: string): string => {
-      const f = (field || '')
+      const f = stripFieldPrefix(field)
         .split(':')[0]
         .trim()
         .toLowerCase()
-        .replace(/\s+(?:findings?|results?|details?|status|value|level)$/g, '')
+        .replace(/\s+(?:findings?|results?|details?|status|value|level|reading)$/g, '')
         .trim();
-      if (/^(spo2|sp02|oxygensaturation|oxygen_saturation)$/.test(f)) return 'oxygensaturation';
+      if (/^(spo2|sp02|oxygensaturation|oxygen_saturation|o2\s*sat|oxygen\s*saturation)$/.test(f)) return 'oxygensaturation';
       if (/^(feverduration|fever_duration|duration)$/.test(f)) return 'feverduration';
       if (/^(temperature|body\s*temperature|temp)$/.test(f)) return 'temperature';
+      if (/^(bp|bloodpressure|blood\s*pressure)$/.test(f)) return 'bloodpressure';
+      if (/^(hr|heartrate|heart\s*rate|pulse|pulse\s*rate)$/.test(f)) return 'heartrate';
+      if (/^(rr|respiratoryrate|respiratory\s*rate|breathing\s*rate)$/.test(f)) return 'respiratoryrate';
+      if (/^(sob|dyspnea|shortness\s*of\s*breath|difficulty\s*breathing|breathlessness)$/.test(f)) return 'dyspnea';
       if (/^(neckstiffness|neck\s*stiffness|stiff\s*neck)$/.test(f)) return 'neckstiffness';
       if (/^(photophobia|light\s*sensitivity|sensitivity\s*to\s*light)$/.test(f)) return 'photophobia';
       if (/^(associatedsymptoms|associated\s*symptoms|other\s*symptoms)$/.test(f)) return 'associatedsymptoms';
+      if (/^(medical\s*history|past\s*medical\s*history|pmh)$/.test(f)) return 'medicalhistory';
       return f;
     };
 
@@ -1013,13 +1103,13 @@ Return ONLY valid JSON:
         /\b(temp|temperature|fever|febrile|pyrexia)\b/i.test(lowerNote));
 
     const shouldExcludeItem = (item: MissingInformationItem): boolean => {
-      const f = (item.field || '').trim().toLowerCase();
+      const f = stripFieldPrefix(item.field || '').toLowerCase();
       const fieldBase = f.split(':')[0].trim();
       const canon = canonicalKey(fieldBase);
       if (excludeFields) {
         if (excludeFields.has(f) || excludeFields.has(fieldBase) || excludeFields.has(canon)) return true;
         for (const ans of excludeFields) {
-          const cleanAns = ans.trim().toLowerCase();
+          const cleanAns = stripFieldPrefix(ans).toLowerCase();
           if (
             cleanAns &&
             (f.startsWith(`${cleanAns}:`) ||
@@ -1036,6 +1126,39 @@ Return ONLY valid JSON:
         m[1].trim(),
       );
       if (documentedKeys.some(k => fieldBase === k || fieldBase.startsWith(`${k} `))) return true;
+      const fieldParts = fieldBase
+        .split(/[\/,]|\b(?:or|and)\b/i)
+        .map(p => p.trim())
+        .filter(p => p.length >= 3);
+      if (fieldParts.some(part => isTermExplicitlyDeniedInNote(part))) return true;
+      if (fieldBase.includes(' ') || fieldBase.includes('/')) {
+        if (lowerNote.includes(fieldBase)) return true;
+      }
+      const isBinaryPresenceQuestion =
+        /^(?:is|does|has|are|have)\s+(?:the\s+patient\s+)?(?:experiencing|having|have|developed|any)\b/i.test(
+          (item.question || '').trim(),
+        );
+      if (
+        isBinaryPresenceQuestion &&
+        fieldParts.some(part => part.length >= 4 && new RegExp(`\\b${part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(lowerNote))
+      ) {
+        return true;
+      }
+      if (
+        /\b(?:associated|other|additional|general|systemic|gi|gastrointestinal|respiratory|neurological)\s*symptoms?\b/i.test(
+          fieldBase,
+        ) &&
+        deniedRootsInCorpus.length > 0
+      ) {
+        const normalizedQuestion = normalizeSymptomStems(item.question || '');
+        if (
+          deniedRootsInCorpus.some(root =>
+            new RegExp(`\\b${root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(normalizedQuestion),
+          )
+        ) {
+          return true;
+        }
+      }
       if (followUpExtraText && fieldBase.length >= 3) {
         const escField = fieldBase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const answeredInFollowUp =
@@ -1045,7 +1168,9 @@ Return ONLY valid JSON:
           ).test(followUpExtraText) || new RegExp(`\\b${escField}\\s*(?::|is|was|=|-)\\s*\\w+`, 'i').test(followUpExtraText);
         if (answeredInFollowUp) return true;
       }
-      if (/^vital\s*signs\b/.test(f)) return true;
+      if (/^vital\s*signs?(?:\s+for\b.*)?$/i.test(f)) {
+        return true;
+      }
       if (
         /\b(?:cause|etiology|diagnosis)\b/i.test(fieldBase) ||
         /\bwhat\s+is\s+the\s+(?:cause|etiology|diagnosis)\b/i.test(item.question || '')
@@ -1063,6 +1188,8 @@ Return ONLY valid JSON:
       if (/duration|\bonset\b/.test(fieldBase)) return hasDuration;
       if (/temp|temperature/.test(fieldBase) && hasMeasuredTemperature) return true;
       if (/spo2|oxygen/.test(fieldBase) && hasSpO2) return true;
+      if (canon === 'heartrate' && hasHeartRate) return true;
+      if (canon === 'respiratoryrate' && hasRespiratoryRate) return true;
       if (/hemoptysis/.test(fieldBase) && hasHemoptysis) return true;
       if (/swelling/.test(fieldBase) && hasJointSwellingMention) return true;
       if (/(bp|blood.?pressure|hemodynamic)/.test(fieldBase) && (hasBloodPressure || !bpClinicallyIndicated)) return true;
@@ -1076,22 +1203,67 @@ Return ONLY valid JSON:
       return false;
     };
 
+    const hasFalsePositiveDeniedReason = (reason: string): boolean => {
+      const deniedTerms = Array.from(
+        lowerNote.matchAll(/\b(?:no|without|denies?|denied)\s+(?:any\s+)?([a-z]{4,20}(?:\s+[a-z]{3,15})?)\b/g),
+      ).map(m => m[1].trim());
+      if (deniedTerms.length === 0) return false;
+      const rLower = reason.toLowerCase();
+      return deniedTerms.some(term => {
+        if (/^(?:fever|pain|symptom|symptoms|sign|signs|history|other|known|chronic)$/.test(term)) return false;
+        const esc = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return (
+          new RegExp(`\\bwith\\s+${esc}\\b`, 'i').test(rLower) ||
+          new RegExp(`\\b(?:presenting|presents|has|having|reported)\\s+(?:with\\s+)?${esc}\\b`, 'i').test(rLower)
+        );
+      });
+    };
+
     const seen = new Set<string>();
+    const seenParts = new Set<string>();
+    const seenQuestions = new Set<string>();
     return candidateItems
-      .map(item => ({
-        ...item,
-        reason: isPurePlaceholderReason(item.reason || '')
-          ? `Needed to safely evaluate ${this.formatAnswerLabel(item.field).toLowerCase()} for this presentation`
-          : item.reason,
-        question:
-          item.question ||
-          `Please provide details about ${this.formatAnswerLabel(item.field).toLowerCase()}.`,
-      }))
       .filter(item => {
-        const key = canonicalKey(item.field);
-        if (!key || seen.has(key) || shouldExcludeItem(item)) return false;
+        const cleanField = stripFieldPrefix(item.field) || item.field;
+        const normalizedForCheck = { ...item, field: cleanField };
+        const key = canonicalKey(cleanField);
+        const qKey = (item.question || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+        const parts = cleanField
+          .split(':')[0]
+          .toLowerCase()
+          .split(/[\/,]|\b(?:or|and)\b/i)
+          .map(p => canonicalKey(p.trim()))
+          .filter(p => p.length >= 4);
+        const overlapsExisting = parts.some(p => seenParts.has(p));
+        if (
+          !key ||
+          seen.has(key) ||
+          overlapsExisting ||
+          (qKey && seenQuestions.has(qKey)) ||
+          shouldExcludeItem(normalizedForCheck)
+        ) {
+          return false;
+        }
         seen.add(key);
+        for (const p of parts) seenParts.add(p);
+        if (qKey) seenQuestions.add(qKey);
         return true;
+      })
+      .map(item => {
+        const cleanField = stripFieldPrefix(item.field) || item.field;
+        const rawReason = item.reason || '';
+        const cleanReason =
+          isPurePlaceholderReason(rawReason) || hasFalsePositiveDeniedReason(rawReason)
+            ? `Needed to safely evaluate ${this.formatAnswerLabel(cleanField).toLowerCase()} for this presentation`
+            : rawReason;
+        return {
+          ...item,
+          field: cleanField,
+          reason: cleanReason,
+          question:
+            item.question ||
+            `Please provide details about ${this.formatAnswerLabel(cleanField).toLowerCase()}.`,
+        };
       })
       .slice(0, maxItems);
   }
