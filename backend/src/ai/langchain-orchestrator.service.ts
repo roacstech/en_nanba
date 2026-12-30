@@ -977,12 +977,12 @@ Return ONLY valid JSON:
       /\b(?:hypertens\w*|hypotens\w*|dizz\w*|vertigo|syncope|faint\w*|chest\s*pain|angina|palpitat\w*|shortness\s+of\s+breath|dyspnea|orthopnea|edema|cardiac|heart|stroke|diabet\w*|kidney|renal|sepsis|shock)\b/i.test(lowerNote);
 
     const isPurePlaceholderReason = (reason: string): boolean =>
-      /^(?:not\s+(?:explicitly\s+|clearly\s+|specifically\s+|fully\s+|completely\s+)?(?:mentioned|stated|provided|documented|specified|available)(?:\s+in\s+(?:the\s+)?(?:clinical\s+|encounter\s+)?notes?)?|missing|n\/a|unknown)\.?$/i.test(
+      /^(?:not\s+(?:explicitly\s+|clearly\s+|specifically\s+|fully\s+|completely\s+)?(?:mentioned|stated|provided|documented|specified|available|described)(?:\s+in\s+(?:the\s+)?(?:clinical\s+|encounter\s+)?notes?)?|no\s+mention(?:\s+of(?:\s+in\s+(?:the\s+)?notes?)?)?|missing|n\/a|unknown)\.?$/i.test(
         reason.trim(),
       );
 
     const isLazyReason = (reason: string): boolean =>
-      /^(?:[a-z\s/]{1,30}\s+)?(?:not\s+(?:explicitly\s+|clearly\s+|specifically\s+|fully\s+|completely\s+|yet\s+)?(?:mentioned|stated|provided|documented|specified|available|covered)(?:\s+in\s+(?:the\s+)?(?:clinical\s+|encounter\s+)?notes?)?|no\s+mention\s+of\b.*|not\s+enough\s+information.*|missing|n\/a|unknown)\.?$/i.test(
+      /^(?:[a-z\s/]{1,30}\s+)?(?:not\s+(?:explicitly\s+|clearly\s+|specifically\s+|fully\s+|completely\s+|yet\s+)?(?:mentioned|stated|provided|documented|specified|available|covered|described)(?:\s+in\s+(?:the\s+)?(?:clinical\s+|encounter\s+)?notes?)?|no\s+mention(?:\s+of\b.*)?|not\s+enough\s+information.*|missing|n\/a|unknown)\.?$/i.test(
         reason.trim(),
       ) || /\bwas\s+mentioned\s+in\s+(?:the\s+)?(?:clinical\s+|encounter\s+)?notes?\b/i.test(reason.trim());
 
@@ -991,8 +991,34 @@ Return ONLY valid JSON:
         fieldBase,
       );
 
+    const stripFieldPrefix = (val: string): string =>
+      (val || '')
+        .trim()
+        .replace(
+          /^(?:vital\s*signs?|symptoms?|red\s*flags?|clinical\s*findings?|parameters?|physical\s*exam(?:ination)?)\s*:\s*/i,
+          '',
+        )
+        .trim();
+
+    const isTermExplicitlyDeniedInNote = (term: string): boolean => {
+      const cleanT = term.trim().toLowerCase();
+      if (cleanT.length < 3) return false;
+      const esc = cleanT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return (
+        new RegExp(
+          `\\b(?:no|without|denies?|denied|absent|negative\\s+for|no\\s+history\\s+of)\\s+(?:any\\s+)?(?:or\\s+)?${esc}\\b`,
+          'i',
+        ).test(lowerNote) ||
+        new RegExp(
+          `\\b(?:no|without|denies?|denied)\\s+[a-z\\s,]{1,25}\\b(?:and|or)\\s+(?:no\\s+)?${esc}\\b`,
+          'i',
+        ).test(lowerNote) ||
+        new RegExp(`\\b${esc}\\s*:\\s*(?:no|none|absent|negative)\\b`, 'i').test(lowerNote)
+      );
+    };
+
     const canonicalKey = (field: string): string => {
-      const f = (field || '')
+      const f = stripFieldPrefix(field)
         .split(':')[0]
         .trim()
         .toLowerCase()
@@ -1013,13 +1039,13 @@ Return ONLY valid JSON:
         /\b(temp|temperature|fever|febrile|pyrexia)\b/i.test(lowerNote));
 
     const shouldExcludeItem = (item: MissingInformationItem): boolean => {
-      const f = (item.field || '').trim().toLowerCase();
+      const f = stripFieldPrefix(item.field || '').toLowerCase();
       const fieldBase = f.split(':')[0].trim();
       const canon = canonicalKey(fieldBase);
       if (excludeFields) {
         if (excludeFields.has(f) || excludeFields.has(fieldBase) || excludeFields.has(canon)) return true;
         for (const ans of excludeFields) {
-          const cleanAns = ans.trim().toLowerCase();
+          const cleanAns = stripFieldPrefix(ans).toLowerCase();
           if (
             cleanAns &&
             (f.startsWith(`${cleanAns}:`) ||
@@ -1036,6 +1062,18 @@ Return ONLY valid JSON:
         m[1].trim(),
       );
       if (documentedKeys.some(k => fieldBase === k || fieldBase.startsWith(`${k} `))) return true;
+      const fieldParts = fieldBase
+        .split(/[\/,]|\b(?:or|and)\b/i)
+        .map(p => p.trim())
+        .filter(p => p.length >= 3);
+      if (fieldParts.some(part => isTermExplicitlyDeniedInNote(part))) return true;
+      if (
+        /\brespiratory\s*symptoms?\b/i.test(fieldBase) &&
+        (isTermExplicitlyDeniedInNote('cough') || isTermExplicitlyDeniedInNote('cold')) &&
+        /\b(?:cough|cold)\b/i.test(item.question || '')
+      ) {
+        return true;
+      }
       if (followUpExtraText && fieldBase.length >= 3) {
         const escField = fieldBase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const answeredInFollowUp =
@@ -1045,7 +1083,9 @@ Return ONLY valid JSON:
           ).test(followUpExtraText) || new RegExp(`\\b${escField}\\s*(?::|is|was|=|-)\\s*\\w+`, 'i').test(followUpExtraText);
         if (answeredInFollowUp) return true;
       }
-      if (/^vital\s*signs\b/.test(f)) return true;
+      if (/^vital\s*signs?\b/.test((item.field || '').trim().toLowerCase()) && !stripFieldPrefix(item.field || '')) {
+        return true;
+      }
       if (
         /\b(?:cause|etiology|diagnosis)\b/i.test(fieldBase) ||
         /\bwhat\s+is\s+the\s+(?:cause|etiology|diagnosis)\b/i.test(item.question || '')
@@ -1077,20 +1117,27 @@ Return ONLY valid JSON:
     };
 
     const seen = new Set<string>();
+    const seenQuestions = new Set<string>();
     return candidateItems
-      .map(item => ({
-        ...item,
-        reason: isPurePlaceholderReason(item.reason || '')
-          ? `Needed to safely evaluate ${this.formatAnswerLabel(item.field).toLowerCase()} for this presentation`
-          : item.reason,
-        question:
-          item.question ||
-          `Please provide details about ${this.formatAnswerLabel(item.field).toLowerCase()}.`,
-      }))
+      .map(item => {
+        const cleanField = stripFieldPrefix(item.field) || item.field;
+        return {
+          ...item,
+          field: cleanField,
+          reason: isPurePlaceholderReason(item.reason || '')
+            ? `Needed to safely evaluate ${this.formatAnswerLabel(cleanField).toLowerCase()} for this presentation`
+            : item.reason,
+          question:
+            item.question ||
+            `Please provide details about ${this.formatAnswerLabel(cleanField).toLowerCase()}.`,
+        };
+      })
       .filter(item => {
         const key = canonicalKey(item.field);
-        if (!key || seen.has(key) || shouldExcludeItem(item)) return false;
+        const qKey = (item.question || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+        if (!key || seen.has(key) || (qKey && seenQuestions.has(qKey)) || shouldExcludeItem(item)) return false;
         seen.add(key);
+        if (qKey) seenQuestions.add(qKey);
         return true;
       })
       .slice(0, maxItems);
