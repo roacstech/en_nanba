@@ -242,6 +242,31 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
           c => !/\b(?:inconsistent|conflicting|unknown|missing)\b.*\bage\b|\bage\b.*\b(?:inconsistent|conflict|discrepancy)\b/i.test(c.hazard || ''),
         );
       }
+      const spo2Matches = Array.from(lowerNoteForGrounding.matchAll(/\b(?:spo2|oxygen\s*saturation|o2\s*sat)\D{0,10}(\d{2,3})\s*%?/g)).map(m =>
+        Number(m[1]),
+      );
+      if (patient?.vitals?.oxygenSaturation != null) {
+        spo2Matches.push(Number(patient.vitals.oxygenSaturation));
+      }
+      const hasHypoxemiaOrOxygenTherapy =
+        spo2Matches.some(v => v > 0 && v < 94) ||
+        /\b(?:hypox(?:ia|emia)|oxygen\s*therapy|o2\s*therapy|supplemental\s*oxygen|nasal\s*cannula|ventilator|non-rebreather)\b/i.test(
+          lowerNoteForGrounding,
+        );
+      if (!hasHypoxemiaOrOxygenTherapy) {
+        validatedResponse.contradictionsIdentified = validatedResponse.contradictionsIdentified.filter(
+          c =>
+            !/\b(?:oxygen\s*therapy|supplemental\s*oxygen|inadequate\s*oxygen)\b/i.test(
+              `${c.hazard || ''} ${(c.entitiesInvolved || []).join(' ')}`,
+            ),
+        );
+        if (validatedResponse.recommendedPlan?.immediateActions) {
+          validatedResponse.recommendedPlan.immediateActions =
+            validatedResponse.recommendedPlan.immediateActions.filter(
+              act => !/\b(?:continue\s+oxygen\s+therapy|supplemental\s+oxygen|prescribe\s+oxygen)\b/i.test(act),
+            );
+        }
+      }
     }
 
     if (Array.isArray(validatedResponse.differentialDiagnoses)) {
