@@ -268,6 +268,17 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
             );
         }
       }
+      const hasNumericTemp =
+        /(?:^|[\s,(])\d+(?:\.\d+)?\s*°\s*[fc]\b/i.test(lowerNoteForGrounding) ||
+        /\b(?:9[4-9]|10[0-9]|3[4-9]|4[0-3])(?:\.\d+)?\s*°?\s*[fc]\b/i.test(lowerNoteForGrounding);
+      if (hasNumericTemp) {
+        validatedResponse.contradictionsIdentified = validatedResponse.contradictionsIdentified.filter(
+          c =>
+            !/\b(?:inadequate|missing|unknown|unmeasured)\b.*\btemp(?:erature)?\b|\btemp(?:erature)?\b.*\b(?:not\s+measured|missing|unknown|inadequate)\b/i.test(
+              c.hazard || '',
+            ),
+        );
+      }
     }
 
     if (Array.isArray(validatedResponse.differentialDiagnoses)) {
@@ -289,6 +300,13 @@ Synthesize the patient case, validate the deterministic alerts, identify all cri
 
       const noNeckStiffness = /\bneck\s*stiffness\s*:\s*no\b|\bno\s+neck\s*stiffness\b/i.test(lowerNoteForGrounding);
       const noPhotophobia = /\bphotophobia\s*:\s*no\b|\bno\s+photophobia\b/i.test(lowerNoteForGrounding);
+      const noHeadache =
+        /\b(?:no|without|denies?|denied)\s+(?:any\s+)?headache\b|\bheadache\s*:\s*no\b/i.test(lowerNoteForGrounding);
+      if (noHeadache) {
+        validatedResponse.differentialDiagnoses = validatedResponse.differentialDiagnoses.filter(
+          d => !/\b(?:tension\s+headache|migraine|cluster\s+headache|primary\s+headache|^headache)\b/i.test(d.conditionName || ''),
+        );
+      }
       const isRespiratoryDiagRe =
         /\b(?:upper\s+respiratory|urti|common\s+cold|nasopharyngitis|acute\s+rhinitis|bronchitis|pneumonia|sinusitis|pharyngitis|tonsillitis|respiratory\s+tract\s+infection)\b/i;
       const hasTbSymptoms =
@@ -974,6 +992,15 @@ Return ONLY valid JSON:
     const hasJointSwellingMention = /\b(?:joint\s*swelling|jointswelling|swelling|swollen|redness|erythema|warmth)\b/i.test(
       lowerNote,
     );
+    const hasHeartRate =
+      Boolean(patient?.vitals?.heartRate) ||
+      (!isExplicitlyAbsent('hr|heart\\s*rate|pulse') &&
+        /\b(?:hr|heart\s*rate|pulse)\s*(?::|is|of|=)?\s*\d{2,3}\b|\b\d{2,3}\s*bpm\b/i.test(lowerNote));
+    const hasRespiratoryRate =
+      !isExplicitlyAbsent('rr|respiratory\\s*rate') &&
+      /\b(?:rr|respiratory\s*rate|breathing\s*rate)\s*(?::|is|of|=)?\s*\d{1,2}\b|\b\d{1,2}\s*(?:breaths?\s*\/\s*min|bpm)\b/i.test(
+        lowerNote,
+      );
 
     const bpClinicallyIndicated =
       (patient?.chronicConditions?.length ?? 0) > 0 ||
@@ -990,7 +1017,7 @@ Return ONLY valid JSON:
       ) || /\bwas\s+mentioned\s+in\s+(?:the\s+)?(?:clinical\s+|encounter\s+)?notes?\b/i.test(reason.trim());
 
     const isRoutineLowValueField = (fieldBase: string): boolean =>
-      /\b(?:medications?|allerg(?:y|ies)|family\s*history|previous\s*illness(?:es)?|past\s*medical\s*history|lab\s*results?|travel\s*history|social\s*history)\b/i.test(
+      /\b(?:medications?|allerg(?:y|ies)|family\s*history|previous\s*illness(?:es)?|(?:past\s*)?medical\s*history|lab\s*results?|travel\s*history|social\s*history)\b/i.test(
         fieldBase,
       );
 
@@ -1025,14 +1052,19 @@ Return ONLY valid JSON:
         .split(':')[0]
         .trim()
         .toLowerCase()
-        .replace(/\s+(?:findings?|results?|details?|status|value|level)$/g, '')
+        .replace(/\s+(?:findings?|results?|details?|status|value|level|reading)$/g, '')
         .trim();
-      if (/^(spo2|sp02|oxygensaturation|oxygen_saturation)$/.test(f)) return 'oxygensaturation';
+      if (/^(spo2|sp02|oxygensaturation|oxygen_saturation|o2\s*sat|oxygen\s*saturation)$/.test(f)) return 'oxygensaturation';
       if (/^(feverduration|fever_duration|duration)$/.test(f)) return 'feverduration';
       if (/^(temperature|body\s*temperature|temp)$/.test(f)) return 'temperature';
+      if (/^(bp|bloodpressure|blood\s*pressure)$/.test(f)) return 'bloodpressure';
+      if (/^(hr|heartrate|heart\s*rate|pulse|pulse\s*rate)$/.test(f)) return 'heartrate';
+      if (/^(rr|respiratoryrate|respiratory\s*rate|breathing\s*rate)$/.test(f)) return 'respiratoryrate';
+      if (/^(sob|dyspnea|shortness\s*of\s*breath|difficulty\s*breathing|breathlessness)$/.test(f)) return 'dyspnea';
       if (/^(neckstiffness|neck\s*stiffness|stiff\s*neck)$/.test(f)) return 'neckstiffness';
       if (/^(photophobia|light\s*sensitivity|sensitivity\s*to\s*light)$/.test(f)) return 'photophobia';
       if (/^(associatedsymptoms|associated\s*symptoms|other\s*symptoms)$/.test(f)) return 'associatedsymptoms';
+      if (/^(medical\s*history|past\s*medical\s*history|pmh)$/.test(f)) return 'medicalhistory';
       return f;
     };
 
@@ -1070,6 +1102,19 @@ Return ONLY valid JSON:
         .map(p => p.trim())
         .filter(p => p.length >= 3);
       if (fieldParts.some(part => isTermExplicitlyDeniedInNote(part))) return true;
+      if (fieldBase.includes(' ') || fieldBase.includes('/')) {
+        if (lowerNote.includes(fieldBase)) return true;
+      }
+      const isBinaryPresenceQuestion =
+        /^(?:is|does|has|are|have)\s+(?:the\s+patient\s+)?(?:experiencing|having|have|developed|any)\b/i.test(
+          (item.question || '').trim(),
+        );
+      if (
+        isBinaryPresenceQuestion &&
+        fieldParts.some(part => part.length >= 4 && new RegExp(`\\b${part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(lowerNote))
+      ) {
+        return true;
+      }
       if (
         /\brespiratory\s*symptoms?\b/i.test(fieldBase) &&
         (isTermExplicitlyDeniedInNote('cough') || isTermExplicitlyDeniedInNote('cold')) &&
@@ -1086,7 +1131,7 @@ Return ONLY valid JSON:
           ).test(followUpExtraText) || new RegExp(`\\b${escField}\\s*(?::|is|was|=|-)\\s*\\w+`, 'i').test(followUpExtraText);
         if (answeredInFollowUp) return true;
       }
-      if (/^vital\s*signs?\b/.test((item.field || '').trim().toLowerCase()) && !stripFieldPrefix(item.field || '')) {
+      if (/^vital\s*signs?(?:\s+for\b.*)?$/i.test(f)) {
         return true;
       }
       if (
@@ -1106,6 +1151,8 @@ Return ONLY valid JSON:
       if (/duration|\bonset\b/.test(fieldBase)) return hasDuration;
       if (/temp|temperature/.test(fieldBase) && hasMeasuredTemperature) return true;
       if (/spo2|oxygen/.test(fieldBase) && hasSpO2) return true;
+      if (canon === 'heartrate' && hasHeartRate) return true;
+      if (canon === 'respiratoryrate' && hasRespiratoryRate) return true;
       if (/hemoptysis/.test(fieldBase) && hasHemoptysis) return true;
       if (/swelling/.test(fieldBase) && hasJointSwellingMention) return true;
       if (/(bp|blood.?pressure|hemodynamic)/.test(fieldBase) && (hasBloodPressure || !bpClinicallyIndicated)) return true;
@@ -1136,8 +1183,35 @@ Return ONLY valid JSON:
     };
 
     const seen = new Set<string>();
+    const seenParts = new Set<string>();
     const seenQuestions = new Set<string>();
     return candidateItems
+      .filter(item => {
+        const cleanField = stripFieldPrefix(item.field) || item.field;
+        const normalizedForCheck = { ...item, field: cleanField };
+        const key = canonicalKey(cleanField);
+        const qKey = (item.question || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+        const parts = cleanField
+          .split(':')[0]
+          .toLowerCase()
+          .split(/[\/,]|\b(?:or|and)\b/i)
+          .map(p => canonicalKey(p.trim()))
+          .filter(p => p.length >= 4);
+        const overlapsExisting = parts.some(p => seenParts.has(p));
+        if (
+          !key ||
+          seen.has(key) ||
+          overlapsExisting ||
+          (qKey && seenQuestions.has(qKey)) ||
+          shouldExcludeItem(normalizedForCheck)
+        ) {
+          return false;
+        }
+        seen.add(key);
+        for (const p of parts) seenParts.add(p);
+        if (qKey) seenQuestions.add(qKey);
+        return true;
+      })
       .map(item => {
         const cleanField = stripFieldPrefix(item.field) || item.field;
         const rawReason = item.reason || '';
@@ -1153,14 +1227,6 @@ Return ONLY valid JSON:
             item.question ||
             `Please provide details about ${this.formatAnswerLabel(cleanField).toLowerCase()}.`,
         };
-      })
-      .filter(item => {
-        const key = canonicalKey(item.field);
-        const qKey = (item.question || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-        if (!key || seen.has(key) || (qKey && seenQuestions.has(qKey)) || shouldExcludeItem(item)) return false;
-        seen.add(key);
-        if (qKey) seenQuestions.add(qKey);
-        return true;
       })
       .slice(0, maxItems);
   }
